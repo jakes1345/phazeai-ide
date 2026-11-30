@@ -260,12 +260,16 @@ a request would pass the budget, which after compaction means a single turn
 too large to fit.
 
 Not done here:
-- **Clearing old tool results in batches** (Claude's `clear_tool_uses`). It is
-  a beta server-side feature that the test servers here can't check; it needs a
-  run against the live API first.
+- **Clearing old tool results in batches:** done in T9, client-side, so it
+  works with every provider.
 - **Re-injecting the plan and recently edited files after compaction.** The
   instruction files are already kept (they are in the system prompt). Phaze has
   no plan or to-do state yet; this comes with the to-do work.
+- **Clearing old tool results in batches** (Claude's `clear_tool_uses`). It is
+  a beta server-side feature that the test servers here can't check; it needs a
+  run against the live API first.
+- **Re-injecting the plan and recently edited files after compaction:** done
+  in T10.
 
 ### T7: side jobs on a cheap model, and local-model settings
 Built:
@@ -294,13 +298,354 @@ Built:
   requests and no longer sends unset options as `null`.
 
 Not done here:
-- **Thinking off for helper calls:** Phaze never turns thinking on, so there
-  is nothing to turn off yet. It belongs with the model-list update (gap 3),
-  since newer models such as Claude Haiku 5.5 think by default.
+- **Thinking off for helper calls:** done in T8 as effort `low` on side jobs.
 - **llama-server slots and `--cache-reuse`:** no llama-server binary can be
   run in this environment to check the flags against, so this waits for a
   test on a real machine.
 
+### T8: current Claude models
+Built:
+- **Defaults move off Claude Sonnet 4.5 before it retires on 2026-11-30.**
+  The agent defaults to Sonnet 5.5 ($2/$10 per million tokens instead of
+  $3/$15) and side jobs to Haiku 5.5 ($0.10/$0.50 instead of Haiku 4.5's
+  $1/$5). A config that still names a retired model is sent as its
+  replacement (`claude::current_model_id`); Sonnet 4.5 only from its
+  retirement day on.
+- **Thinking blocks go back unchanged.** The 5.5 models think by default and
+  check that each thinking block comes back as it was produced. The stream now
+  keeps every content block (`StreamEvent::RawContent`, `Message::raw_content`)
+  and the next request resends that turn as it came, only when its text and
+  tool calls still match what history holds. Requests to those models also ask
+  the API to drop a stale block rather than fail
+  (`block_binding.prefix_mismatch_behavior: "drop_block"`, beta
+  `thinking-binding-controls-2026-08-01`), since compaction and trimming
+  rewrite history. The cache marker never lands on a thinking block.
+- **Effort.** `[llm] effort` (low, medium, high, xhigh, max) goes to models
+  that take `output_config.effort`; side jobs always run at `low`, which keeps
+  thinking short where the answer is a commit message or one completion.
+- **Haiku 5.5's long-prompt price.** Haiku 5.5 bills five times as much once a
+  prompt passes 100K tokens, so its context budget stops at 72K unless
+  `[llm] context_tokens` says otherwise.
+- **A refusal is an error,** not an empty reply that the loop would retry.
+- `max_tokens` is 32,000 for thinking models (thinking counts toward it) and
+  8,192 otherwise.
+
+Not done here: the bench has not been rerun against the real API (no key
+where this was built), so T8 has no results row yet.
+### T9: old tool results cleared in batches
+Built:
+- **One batch, before compaction.** Once the conversation passes 60% of the
+  context budget (compaction starts at 80%), every tool result of an earlier
+  turn becomes a one-line note naming the call and its arguments, its size,
+  and either "run it again" (read-only tools) or "the call already ran"
+  (writes and commands, which must not be repeated just to see their output)
+  (`ConversationHistory::clear_old_tool_results`). The turn being worked on
+  keeps its results, since the model may be building its answer from all of
+  them, and so do the newest three overall. Calls, replies and questions
+  stay, so every call still pairs with a result.
+- **Where it saves.** The CLI keeps tool results across turns, so long CLI
+  sessions gain most. The IDE chat already sends earlier turns as text only.
+  `Agent::with_tool_result_clearing(false)` turns it off.
+- **Measured** on the stress suite's 16-turn local-model session (budget from
+  a 16K window, tool output worth several budgets): with clearing, no summary
+  was needed (6 without) and the turn requests carried 228,318 prompt tokens
+  instead of 258,578 (-11.7%), before counting the 6 summary requests saved.
+  Every turn still got its exact answer.
+- **Only when it pays.** Clearing changes the start of the request, so a
+  prefix cache writes it once more. A batch must free at least 10% of the
+  budget and takes everything it may, so the next one comes only after the
+  conversation has grown back. Results under 600 bytes, and the `todo` and
+  `memory` tools' results, are never cleared.
+- A cleared read no longer counts as a repeat (`repeat_of`), so reading the
+  file again sends it in full.
+- The CLI, the IDE chat and Composer say how many outputs were cleared and the
+  tokens before and after; `-p --output json` emits `tool_results_cleared`.
+- Server-side clearing (Claude's `clear_tool_uses` beta) is not used: it works
+  on Claude only, and the test servers here can't check it.
+- On the Claude 5.5 models (T8), a thinking block that came after a cleared
+  result no longer matches its prefix; the request already asks the API to
+  drop such blocks rather than fail.
+### T10: the checklist and changed files survive compaction
+Built:
+- **Kept word for word under the summary.** When compaction folds part of
+  the conversation, the `todo` tool's newest list from that part and the
+  files it changed (`write_file`, `edit_file`, `delete_path`,
+  `create_directory`, and the destination of `move_path` and `copy_path`;
+  failed calls don't count) are appended to the model's summary under
+  "Kept across compaction" (`context::carried`,
+  `ConversationHistory::compact`). The model's summary can drop either; a
+  long task needs both to carry on without re-reading files to find out what
+  it already did.
+- **Merged across compactions.** The section lives in the summary text, so
+  the IDE, which rebuilds the history from the summary each turn, carries it
+  too. The next compaction reads it back, takes a newer list if the folded
+  part has one (or drops it when the list was emptied or a newer one is still
+  in view), and puts newly changed files first, 20 at most. A copy the model
+  makes of the section is replaced by the rebuilt one, so it appears once.
+- Claude Code and opencode re-inject the plan and recent files after
+  compaction the same way. It costs a few hundred tokens once per compaction
+  and saves the re-reads a lost plan causes.
+### T11: terminal noise stripped from command output
+Built:
+- **`bash` returns the finished text** (`text::clean_terminal_output`, applied
+  to stdout and stderr before the 30,000-byte cap): escape sequences
+  (colours, cursor moves, window titles, hyperlinks) and stray control
+  characters are removed; a line redrawn with carriage returns (progress
+  bars, spinners, `\r\n` line ends) keeps what was drawn last; backspaces
+  erase; a run of three or more identical lines becomes the line once and a
+  count. Output with none of these is returned untouched.
+- **Cleaned before the cap,** so a coloured output whose escapes alone would
+  pass 30,000 bytes now comes back whole instead of cut in the middle.
+- **Measured** on real output captured with colour forced, bytes before and
+  after (escape sequences tokenize badly, so tokens fall at least as much):
+  `cargo check` with 40 warnings 15,910 → 7,937 (-50%); `grep --color=always
+  -rn` 38,734 → 22,893 (-41%); `ls --color=always -la /usr/bin` 96,106 →
+  82,302 (-14%); `git log --stat` with colour 11,828 → 11,428 (-3%); a
+  100-step download progress bar 5,556 → 51 (-99%). Many tools turn colour off
+  without a terminal; this matters where it is forced (`CARGO_TERM_COLOR`,
+  `FORCE_COLOR`, `--color=always`) and for progress output, which many tools
+  print regardless.
+
+### T12: a file read again after a change sends only the changed lines
+Built:
+- **The lines that differ, against the read still shown.** When `read_file`
+  reads the same part of a file as an earlier call whose full result is still
+  in the conversation word for word, and the file has changed since (most
+  often by the agent's own edit), the model gets a short diff against that
+  read instead of the file: a header naming the earlier call, then one
+  `@@ -old +new @@` hunk per change, removed lines with `-`, added lines with
+  `+` and their line number now (`context::reread::change_note`). A file
+  read again unchanged still gets the "Unchanged" pointer to the first read.
+- **Line numbers are set aside when comparing,** so a line added near the top
+  lists that line alone, not every line below it whose number moved; the
+  hunk headers give the new positions.
+- **Only when it is safe and pays.** The earlier read must be remembered as a
+  full result (`ConversationHistory::remember_full_read`) and still be shown
+  whole: one that compaction folded, clearing (T9) replaced with a note or
+  trimming cut no longer counts, and the file is sent in full. The same goes
+  for another range of the file, and for a change large enough that the diff
+  would be more than half the file. Later reads keep comparing with that same
+  full read.
+- Claude Code tells its model about a changed file with the changed lines in
+  the same way.
+### T13: web pages read as text, not HTML
+Built:
+- **`tools::readable`**: a small tolerant HTML scanner that writes the page
+  as Markdown-style text. Scripts, styles, inline SVG, `head`, navigation,
+  footers, form controls and anything `hidden` or `aria-hidden` are left
+  out; headings, lists, tables, code blocks, inline code and links are kept.
+  A link to the same site is written from its path, one elsewhere in full,
+  and an address already linked once is not repeated. No new dependency.
+- **`fetch` returns the readable text of a web page** (with its title and,
+  after a redirect, the final address). The 50 KB cap now applies to that
+  text, not to the raw HTML; up to 10 MB is read to get there. `raw: true`
+  gives the body as received with the response headers, which `fetch` used
+  to send on every call. Other bodies (JSON, plain text) are unchanged.
+- **`browse` uses the same converter,** so its `selector` parameter, which
+  was documented but did nothing, now keeps only the matching element
+  (`tag`, `.class`, `#id`, `tag.class`, `tag#id`); when nothing matches, the
+  whole page comes back with a note saying so. Its links resolve against the
+  final address.
+- **Both render as plain text** for the model: a status line, the title and
+  the text, instead of a JSON object.
+- **Measured** on seven saved real pages (four GitHub pages, a PyPI project
+  page, a rustdoc page and a GTK reference page), in `o200k` tokens, the
+  result as the model sees it before and after. `fetch` (old figures leave
+  out the response headers, so the real saving is larger): 108,062 → 36,172
+  (**-66.5%**). The old `fetch` cut raw HTML at 50 KB, which on the four
+  GitHub pages stops in `<head>` and scripts: 13,000 to 17,000 tokens each
+  with 20 to 34 visible words. Now each page costs 342 to 6,346 tokens and
+  holds the page's text. The PyPI page costs the same (15,005 → 15,023), now
+  as its text instead of its first 50 KB of markup. `browse` with its
+  default of no links: 28,342 → 22,887 (**-19.2%**), with more of each
+  page's content kept than the old converter kept.
+### T14: a leaner tool list
+Built:
+- **Shorter schemas for the eight tools sent with every request.**
+  Parameter descriptions that only repeated the parameter's name
+  (`path`, `command`, `content`, `pattern`, `new_text`) are gone, a default
+  is stated once instead of twice (the text and a `default` key), and the
+  `code_search`, `edit_file`, `bash`, `glob`, `list_files` and `write_file`
+  descriptions say the same in fewer words. What changes how the model
+  calls a tool stays: `edit_file`'s rule for repeated text, `read_file`'s
+  2,000-line limit and 1-based offset, `grep`'s 100-line cap,
+  `code_search`'s "words, not meaning".
+- **A short summary for each held-back tool** (`Tool::summary`), used for
+  its line in `more_tools` instead of the first sentence of its full
+  description. The model asks for a tool's parameters before calling it,
+  so the line only needs to say what the tool is for. A tool without one
+  falls back to the first sentence, and a test makes every tool held back
+  by default carry one.
+- **Measured** on the bench: tool schemas per request 1,266 → 957 tokens
+  (**-24.4%**; `more_tools` 362 → 291, `edit_file` 179 → 126,
+  `code_search` 178 → 117). Input sent 51,718 → 47,392 (**-8.4%**), Claude
+  bill 10,872 → 10,084 (**-7.2%**), against `main` with T12 and T13.
+
+### T15: clearing that pays for its cache rewrite
+Built:
+- **The problem.** T9's clearing changes the conversation from the first
+  cleared result on, and Claude caches only up to a breakpoint, so every
+  clearing writes the rest of the conversation again at 1.25x. On the
+  long-session bench, 8 of 32 requests read only the system prompt from
+  cache and wrote everything after it; three of them came one after another,
+  each clearing one more result as it aged out of the newest three.
+- **The rule** (`ConversationHistory::clear_old_tool_results`). A batch must
+  still free a tenth of the budget, and now also at least as many tokens as
+  the cache will write again (the conversation from the first cleared result
+  to the end, after clearing). A smaller batch waits until more has piled up
+  behind it. From 75% of the budget (`CLEAR_ANYWAY_RATIO`), just under
+  compaction's 80%, it clears anyway: a summary rewrites everything and costs
+  a request of its own.
+- **Measured** on the long-session bench: cache writes 33,330 → 26,816
+  (-19.5%), Claude bill 51,868 → 45,028 input-token units (**-13.2%**), still
+  no summary. Raw tokens sent rise 135,384 → 141,897 (+4.8%), since results
+  stay a little longer; every provider that caches (Claude, OpenAI,
+  DeepSeek, llama.cpp's prompt cache) pays for the rewrite the rule avoids.
+  The stress suite's local session still needs no summary (6 without
+  clearing); its raw tokens go from 228,318 to 236,282 for the same reason.
+  The short bench never clears and is unchanged.
+### T16: inline suggestions reused as you type
+Built:
+- **The problem.** The editor asks for an inline completion after every
+  300 ms pause in typing. When the suggestion on screen is right, typing it
+  pauses several times, and each pause sent a new request for the rest of
+  a suggestion already shown. Backspacing over a typo sent a request for
+  text the model had answered a moment before. On Claude every request is a
+  chat request with up to 60 lines of code around the cursor.
+- **The memory** (`phazeai_core::fim_memory::SuggestionMemory`, one per
+  editor tab). At a pause it returns one of three things:
+  - *Show*: the text before the cursor is the text the suggestion was shown
+    for plus the start of the suggestion, and nothing after the cursor
+    changed, so the rest stays on screen with no request. Copilot keeps a
+    suggestion while it is typed the same way.
+  - *Nothing*: the model already answered nothing for exactly this text.
+  - *Ask*: anything else, as before.
+  Answers are kept for the last 32 places asked about, keyed by hashes of
+  the text before and after the cursor, so backspacing or undoing to text
+  already asked about reuses its answer. An answer that came back after the
+  cursor moved is kept for that text but never typed through.
+- **Measured** with `tests/fim_bench.rs`: the token bench's seven source
+  files (411 lines) typed one character at a time, a pause after each
+  newline and after each word, and a scripted model, so every run makes the
+  same requests. When every suggestion is right, requests fall
+  1,695 → 483 and input tokens 582,376 → 163,107 (**-72.0%**); with a typo
+  in every eighth word, **-60.6%**. When no suggestion is ever right,
+  nothing is reused on clean typing, and the typos alone save 3.8%. Real
+  typing falls between the two, by how often suggestions are taken.
+### T17: the cache kept through a clearing
+Built:
+- **The problem.** Anthropic reads a cached prefix only where an earlier
+  request put a breakpoint, or within 20 blocks before one of this
+  request's. Every earlier tail breakpoint ends past the first result a
+  clearing replaces, so after T15 a clearing still read only the system
+  prompt from cache and wrote the whole conversation again at 1.25x: on the
+  long-session bench, all five clearings read 1,266 to 1,328 tokens.
+- **The horizon** (`mark_clearing_horizon` in `llm/claude.rs`). Each agent
+  request also marks the block just before the oldest tool result that a
+  clearing could still replace (`context::clearable`, the same test
+  `clear_old_tool_results` uses). It stays put until the next clearing, so
+  every request since that result arrived has cached the conversation up
+  to it. The last 16 horizons are kept for the whole process, each with a
+  hash of the prompt up to it (tool schemas, system and conversation), so
+  one survives the new agent and client the IDE builds for every chat
+  message. The request right after a clearing marks the furthest kept
+  horizon whose prompt it still starts with, which is where the cache now
+  ends, and the next request moves on to the new one. Another conversation,
+  or a request without tools such as a summary, never matches or uses up
+  an agent's horizon.
+- **Four breakpoints at most.** With a horizon, the tool schemas give up
+  theirs: the first system block caches them too.
+- **Measured** on the long-session bench: the clearings now read 1,328,
+  1,659, 2,366, 2,688 and 3,273 tokens; cache writes 26,816 → 21,847
+  (-18.5%), Claude bill 45,028 → 39,314 input-token units (**-12.7%**). Raw
+  tokens sent are unchanged (141,897), and so is the short bench, which
+  never clears. OpenAI, DeepSeek and llama.cpp cache any shared prefix
+  without breakpoints, so this is Claude only.
+- **Not checked against the live API** (no key here): the bench models the
+  20-block lookback, but whether Anthropic keeps the horizon's entry warm
+  while longer prefixes are read is not verified. The cache-read counts
+  the API returns on a real session will show it.
+- The two benches share a fixture directory, `HOME` and the working
+  directory, so they now take turns: `cargo test token_bench -- --ignored`
+  failed when both ran at once.
+### T18: the cache kept warm while you read
+Built:
+- **The problem.** Anthropic keeps a cached prefix for five minutes from the
+  start of the last request that read or wrote it. Reading an answer,
+  trying it and replying takes longer than that often, and the next
+  request then writes the whole conversation again at 1.25x instead of
+  reading it at a tenth (a twentieth on Opus and Sonnet 5.5).
+- **The keep-alive** (`llm/keep_alive.rs`). When an agent turn ends with
+  `end_turn`, the request that produced the answer is sent again every four
+  minutes with `max_tokens: 0` and no `stream`, for as long as
+  `[llm] cache_keep_alive_minutes` says (default 15; 0 turns it off). Such a
+  request reads the cached prefix, which restarts its timer, and writes and
+  generates nothing, so each refresh bills a cache read only. The next
+  request in the same conversation (same system prompt and first message)
+  stops the refreshes, and so does a refused one. Requests without tools
+  (summaries, side jobs) and the small model used by side jobs and
+  subagents are never kept warm.
+- **Backing off.** Refreshes are wasted when the reply comes after the
+  window anyway, so once the last three replies all did, answers are not
+  kept warm until a reply comes inside the window again.
+- **Cheaper than the one-hour cache,** which charges 2x for every write in
+  the conversation to keep the few that matter alive.
+- **Measured** on the long-session bench with a pause model (requests 15 s
+  apart within a question, a pause before each new one, entries expiring
+  after five minutes): with 7-minute pauses the Claude bill falls from
+  74,564 to 42,379 (**-43.2%**), with 12-minute pauses to 45,444
+  (**-39.1%**). Pauses under five minutes need no refresh (0%). When every
+  reply comes after the window, the first three answers are still kept
+  warm and it costs **+4.5%**. Raw tokens per question are unchanged.
+- **Not checked against the live API** (no key here). Refreshes are not
+  yet counted in the app's usage and cost display. `max_tokens: 0` is
+  refused with forced tool choice, structured output and `thinking.type:
+  "enabled"`; the agent loop uses none of them on a turn that ended, and a
+  refusal just stops the refreshes.
+### T19: project paths in command output given relative to it
+Built:
+- **The problem.** `find`, test runners, linters and stack traces write
+  paths out in full, so every line repeats the project folder: on a
+  `find crates -name '*.rs'` of this repository that is about nine tokens
+  of 22 per line.
+- **The change** (`relative_to` in `tools/bash.rs`). When the shell ran in
+  the folder that relative paths are read from (the workspace root, else
+  the process's directory) and is still there afterwards, that folder's
+  prefix is taken off the paths in stdout and stderr: `/home/me/app/src/main.rs:3:`
+  becomes `src/main.rs:3:`, which means the same file to the shell and to
+  the file tools. The folder is matched as the shell spells it and as its
+  canonical path, only where a path starts (`/tmp/home/me/app/x` and
+  `/home/me/app-old/x` are left alone), never when it is `/`, and the
+  folder itself becomes `.`. After a `cd` elsewhere nothing is changed,
+  since a relative path would then mean something else to the shell.
+- **Measured:** that `find` listing (336 paths) falls from 7,281 to 4,257
+  tokens (**-41.5%**). The short bench, which runs few such commands, falls
+  from 47,392 to 47,212 tokens sent (-0.4%) and its Claude bill from 10,084
+  to 10,025 (-0.6%); the long-session bench is unchanged.
+### T20: passing tests and build steps folded out of command output
+Built:
+- **The problem.** Running the tests is the command an agent runs most, and
+  most runners print a line for every test that passed: `cargo test` prints
+  `test a::b ... ok` for each of the core crate's 709 tests, and `go test -v`,
+  `pytest -v`, `python -m unittest -v`, nextest, Jest, Vitest and Mocha do the
+  same. Builds print one `Compiling`/`Checking` line per dependency. The
+  model acts on the failures, warnings and summary, not on those lines. A run
+  over the 30,000-byte cap also lost its middle, where one test binary's
+  failures can sit among the others.
+- **The change** (`tools/fold.rs`, applied to `bash` stdout and stderr after
+  cleaning and before the cap). A run of four or more such lines becomes one
+  line that counts them by kind and says how to see them (send the output to
+  a file and read it). Failures, skips, warnings, errors and summaries are
+  never folded and stay in place, so a failure keeps its position between
+  the passes around it. Works with every provider: it changes what the tool
+  returns, not how a request is billed.
+- **Measured** on real output captured here, tokens sent to the model
+  (o200k), after T11's cleaning and the cap:
+  `cargo test -p phazeai-core --lib` 7,624 → 147 (**-98.1%**; before, its
+  14,176 tokens were cut to the cap, now it comes back whole); a fresh `cargo
+  check -p phazeai-core` (257 build steps) 3,144 → 45 (**-98.6%**); `go test
+  -v strings` 2,435 → 41 (**-98.3%**); a nine-test `pytest -v` run 409 → 202
+  (**-50.6%**). The benches run no tests, so they are unchanged.
 ### Not adopted
 - **LLMLingua-style prompt compression.** Its own follow-up work reports poor
   results on code, it needs a second model, and its rewrites break cache
@@ -323,6 +668,15 @@ Rerun the bench after each PR and add a row. Real numbers only.
 | T5: compact tool results | 52,695 | -57.1% | 89.4% | 1,477 of 1,518 | Tool results as plain text instead of pretty JSON, plus default caps. Raw input fell 42.5% from T4's 91,678, past the 61,000 target. Claude bill: **11,693 (22.2% of sent)** from 47,192 read and 5,579 written, a **90.5% cut** from the T2 commit's 123,206. |
 | T6: cached compaction | 52,695 | -57.1% | 89.4% | 1,477 of 1,518 | The short bench doesn't compact, so it is unchanged. Long-session bench (36 requests, 4 compactions), billed as Claude bills: **50,708**, down from 58,909 before this change (**-13.9%**). The summaries alone: **8,523**, down from 16,724 (**-49.0%**). Three of the four summaries now read 6,479 to 6,605 tokens from cache instead of 0 to 180; the fourth was too close to the budget to ask in place and used the transcript. |
 | T7: side models, Ollama settings | 52,695 | -57.1% | 89.4% | 1,477 of 1,518 | The agent's own requests are unchanged by design. Inline completions, commit messages and terminal commands move to the provider's cheap model: with Claude Sonnet 4.5, a third of the price per token ($1/$5 instead of $3/$15). Ollama now gets the window the budget assumes, so long prompts are no longer cut at its default window. |
+| T12: changed lines on re-read | 51,718 | -57.9% | 90.4% | 1,560 of 1,601 | Measured against main just before it, which had grown to 53,857 since T7 (new tools such as `code_search`): **-4.0%**. The re-read of `src/config.rs` after two edits fell from 929 new tokens to 216. Claude bill: **10,872 (21.0% of sent)**, down from 11,905 on that commit, **-8.7%**: the re-read was a cache write at 1.25x. |
+| T13: readable web pages | 51,718 | -57.9% | 90.4% | 1,560 of 1,601 | The bench reads no web pages, so it is unchanged from T12. On seven saved real pages, what the model gets from `fetch` fell from 108,062 to 36,172 tokens (**-66.5%**) and from `browse` from 28,342 to 22,887 (**-19.2%**). Four of the old `fetch` results were GitHub pages cut inside `<head>`, at 13,000 to 17,000 tokens for 20 to 34 visible words. |
+| T14: leaner tool list | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | Tool schemas per request 1,266 → 957 tokens (-24.4%). Against `main` before it (51,718): **-8.4%** sent. Claude bill **10,084 (21.2% of sent)**, down from 10,872 (**-7.2%**). Round 5 together (T12 to T14) against 53,857 before T12: **-12.0%** sent, Claude bill 11,905 → 10,084 (**-15.3%**). |
+| T15: clearing that pays | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | The short bench never clears, so it is unchanged. Long-session bench: Claude bill **45,028**, down from 51,868 (**-13.2%**); cache writes 33,330 → 26,816; raw sent 135,384 → 141,897 (+4.8%). |
+| T16: inline suggestions reused | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | Chat is unchanged. Inline completion bench (411 lines typed): input tokens 582,376 → 163,107 (**-72.0%**) when suggestions are right, -60.6% with typos, 0% to -3.8% when they never are. |
+| T17: cache kept through a clearing | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | The short bench never clears, so it is unchanged. Long-session bench: Claude bill **39,314**, down from 45,028 (**-12.7%**); cache writes 26,816 → 21,847; raw sent unchanged at 141,897. |
+| T18: cache kept warm while you read | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | The benches run requests back to back, so they are unchanged. Long-session bench with a pause before each question: Claude bill 74,564 → **42,379 (-43.2%)** at 7-minute pauses, → 45,444 (**-39.1%**) at 12; **+4.5%** when every reply comes after the 15-minute window. |
+| T19: relative project paths | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | Against `main` before it: **-0.4%** sent, Claude bill 10,084 → **10,025 (-0.6%)**. A `find` of this repository's 336 source files: 7,281 → 4,257 tokens (**-41.5%**). |
+| T20: passing tests and build steps folded | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches run no tests, so they are unchanged. Real `cargo test` of the core crate: 7,624 → 147 tokens (**-98.1%**), and it no longer hits the output cap; fresh `cargo check`: 3,144 → 45 (**-98.6%**); `go test -v`: 2,435 → 41 (**-98.3%**). |
 
 ## 6. Proposed separately: a built-in local runtime and Hugging Face models
 
