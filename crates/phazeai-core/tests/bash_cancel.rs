@@ -386,3 +386,26 @@ async fn cancelling_a_run_kills_the_shell_command_it_is_waiting_on() {
     );
     wait_until_dead(pid).await;
 }
+
+#[tokio::test]
+async fn a_test_run_comes_back_folded_with_its_failure_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = BashTool::new(dir.path().to_path_buf());
+    // 2,000 passing lines (about 70,000 bytes, past the cap) with one failure
+    // in the middle, where cutting the middle used to drop it.
+    let command = "echo 'running 2001 tests'; \
+                   for i in $(seq 1 1000); do echo \"test a::t$i ... ok\"; done; \
+                   echo 'test a::broken ... FAILED'; \
+                   for i in $(seq 1 1000); do echo \"test b::t$i ... ok\"; done; \
+                   echo; echo 'test result: FAILED. 2000 passed; 1 failed'";
+    let out = tool.execute(json!({ "command": command })).await.unwrap();
+    let note =
+        "lines folded: 1000 tests passed. To see them, send the output to a file and read it.]";
+    assert_eq!(
+        out["stdout"],
+        format!(
+            "running 2001 tests\n[1000 {note}\ntest a::broken ... FAILED\n[1000 {note}\n\n\
+             test result: FAILED. 2000 passed; 1 failed"
+        )
+    );
+}

@@ -622,6 +622,31 @@ Built:
   tokens (**-41.5%**). The short bench, which runs few such commands, falls
   from 47,392 to 47,212 tokens sent (-0.4%) and its Claude bill from 10,084
   to 10,025 (-0.6%); the long-session bench is unchanged.
+### T20: passing tests and build steps folded out of command output
+Built:
+- **The problem.** Running the tests is the command an agent runs most, and
+  most runners print a line for every test that passed: `cargo test` prints
+  `test a::b ... ok` for each of the core crate's 709 tests, and `go test -v`,
+  `pytest -v`, `python -m unittest -v`, nextest, Jest, Vitest and Mocha do the
+  same. Builds print one `Compiling`/`Checking` line per dependency. The
+  model acts on the failures, warnings and summary, not on those lines. A run
+  over the 30,000-byte cap also lost its middle, where one test binary's
+  failures can sit among the others.
+- **The change** (`tools/fold.rs`, applied to `bash` stdout and stderr after
+  cleaning and before the cap). A run of four or more such lines becomes one
+  line that counts them by kind and says how to see them (send the output to
+  a file and read it). Failures, skips, warnings, errors and summaries are
+  never folded and stay in place, so a failure keeps its position between
+  the passes around it. Works with every provider: it changes what the tool
+  returns, not how a request is billed.
+- **Measured** on real output captured here, tokens sent to the model
+  (o200k), after T11's cleaning and the cap:
+  `cargo test -p phazeai-core --lib` 7,624 → 147 (**-98.1%**; before, its
+  14,176 tokens were cut to the cap, now it comes back whole); a fresh `cargo
+  check -p phazeai-core` (257 build steps) 3,144 → 45 (**-98.6%**); `go test
+  -v strings` 2,435 → 41 (**-98.3%**); a nine-test `pytest -v` run 409 → 202
+  (**-50.6%**). The benches run no tests, so they are unchanged.
+
 ### T21: text written to files cleared from old calls
 Built:
 - **The problem.** T9 clears old tool *results*, but the calls stay whole.
@@ -682,6 +707,7 @@ Rerun the bench after each PR and add a row. Real numbers only.
 | T17: cache kept through a clearing | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | The short bench never clears, so it is unchanged. Long-session bench: Claude bill **39,314**, down from 45,028 (**-12.7%**); cache writes 26,816 → 21,847; raw sent unchanged at 141,897. |
 | T18: cache kept warm while you read | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | The benches run requests back to back, so they are unchanged. Long-session bench with a pause before each question: Claude bill 74,564 → **42,379 (-43.2%)** at 7-minute pauses, → 45,444 (**-39.1%**) at 12; **+4.5%** when every reply comes after the 15-minute window. |
 | T19: relative project paths | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | Against `main` before it: **-0.4%** sent, Claude bill 10,084 → **10,025 (-0.6%)**. A `find` of this repository's 336 source files: 7,281 → 4,257 tokens (**-41.5%**). |
+| T20: passing tests and build steps folded | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches run no tests, so they are unchanged. Real `cargo test` of the core crate: 7,624 → 147 tokens (**-98.1%**), and it no longer hits the output cap; fresh `cargo check`: 3,144 → 45 (**-98.6%**); `go test -v`: 2,435 → 41 (**-98.3%**). |
 | T21: written text cleared from old calls | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches clear no writes, so they are unchanged. A session of real file writes and edits: the same requests send **-37.6%** at a 24,000-token budget (first summary at request 61, not 10) and **-34.6%** at 120,000 (none due by request 200, not 66). |
 
 ## 6. Proposed separately: a built-in local runtime and Hugging Face models
