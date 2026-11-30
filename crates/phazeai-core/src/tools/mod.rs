@@ -10,6 +10,7 @@ mod edit;
 mod fetch;
 mod file;
 mod find_path;
+pub mod fold;
 mod glob;
 mod grep;
 mod list;
