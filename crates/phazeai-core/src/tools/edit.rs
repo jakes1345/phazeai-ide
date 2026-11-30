@@ -85,10 +85,20 @@ impl<'a> EditRequest<'a> {
                 PhazeError::tool(TOOL, format!("Missing required parameter: {name}"))
             })
         };
+        let (old_text, new_text) = (required("old_text")?, required("new_text")?);
+        if [old_text, new_text]
+            .iter()
+            .any(|t| crate::context::is_cleared_input(t))
+        {
+            return Err(PhazeError::tool(
+                TOOL,
+                crate::tools::file::CLEARED_TEXT_REFUSED,
+            ));
+        }
         Ok(Self {
             path: required("path")?,
-            old_text: required("old_text")?,
-            new_text: required("new_text")?,
+            old_text,
+            new_text,
             replace_all: params
                 .get("replace_all")
                 .and_then(|v| v.as_bool())

@@ -595,7 +595,16 @@ fn prefix_hashes(body: &Value) -> Vec<Horizon> {
                     });
                 }
             }
-            None => message["content"].to_string().hash(&mut h),
+            // A plain string is one text block to the API (the markers
+            // below turn it into one), so it is a place a horizon can be.
+            None => {
+                message["content"].to_string().hash(&mut h);
+                out.push(Horizon {
+                    message: i,
+                    block: 0,
+                    hash: h.finish(),
+                });
+            }
         }
     }
     out
@@ -640,6 +649,12 @@ fn mark_clearing_horizon(messages: &mut [Value], prefixes: &[Horizon], agent: bo
                 Some("tool_use") => {
                     if let (Some(id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) {
                         names.insert(id.to_string(), name.to_string());
+                        // A clearing also replaces text earlier calls wrote
+                        // to files, so it can start at a call.
+                        if crate::context::clearable_input(name, &block["input"]) {
+                            oldest = Some((i, j));
+                            break 'find;
+                        }
                     }
                 }
                 Some("tool_result") => {
@@ -686,7 +701,19 @@ fn mark_clearing_horizon(messages: &mut [Value], prefixes: &[Horizon], agent: bo
     }
     drop(kept);
     mark.is_some_and(|h| {
-        let block = &mut messages[h.message]["content"][h.block];
+        let content = &mut messages[h.message]["content"];
+        if let Some(text) = content.as_str() {
+            if text.is_empty() {
+                return false;
+            }
+            *content = serde_json::json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": ephemeral(),
+            }]);
+            return true;
+        }
+        let block = &mut content[h.block];
         let markable = !is_thinking(block)
             && (block["type"] != "text" || block["text"].as_str().is_some_and(|t| !t.is_empty()));
         if markable {
@@ -1267,6 +1294,33 @@ mod tests {
         assert_eq!(
             breakpoints(&body),
             ["system[0]", "system[1]", "messages[1][0]", "messages[6][0]"]
+        );
+    }
+
+    #[test]
+    fn a_write_whose_text_a_clearing_would_replace_sets_the_horizon() {
+        // The first call wrote a file; its result is short, but a clearing
+        // would replace the text it wrote, so the horizon is the block
+        // before that call, not before the later read.
+        let mut write = call("w", "write_file");
+        write.function.arguments = json!({
+            "path": "src/a.rs",
+            "content": "x".repeat(crate::context::MIN_CLEARED_INPUT_BYTES),
+        })
+        .to_string();
+        let messages = [
+            Message::system(format!("You are Phaze.{GIT_HEADING}- Git branch: written")),
+            Message::user("Write it, then read b"),
+            Message::assistant_with_tools("", vec![write]),
+            Message::tool_result("w", "{\"success\":true}"),
+            Message::assistant_with_tools("", vec![call("r", "read_file")]),
+            Message::tool_result("r", "y".repeat(crate::context::MIN_CLEARED_BYTES)),
+        ];
+        let tools = [tool("read_file"), tool("write_file")];
+        let body = ClaudeClient::new("k").build_request_body(&messages, &tools, true);
+        assert_eq!(
+            breakpoints(&body),
+            ["system[0]", "system[1]", "messages[0][0]", "messages[4][0]"]
         );
     }
 

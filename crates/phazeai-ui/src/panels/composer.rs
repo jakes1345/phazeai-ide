@@ -658,14 +658,14 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                                 }
                                 AgentEvent::ToolResultsCleared {
                                     results,
+                                    inputs,
                                     tokens_before,
                                     tokens_after,
                                 } => {
                                     let _ = tx2.send(ComposerUpdate::Notice(format!(
-                                        "Cleared {results} old tool output{} to stay within \
-                                         the context budget (~{tokens_before} → \
-                                         ~{tokens_after} tokens)",
-                                        if results == 1 { "" } else { "s" }
+                                        "Cleared {} to stay within the context budget \
+                                         (~{tokens_before} → ~{tokens_after} tokens)",
+                                        phazeai_core::cleared_summary(results, inputs)
                                     )));
                                 }
                                 AgentEvent::Complete { iterations } => {

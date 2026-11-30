@@ -147,6 +147,13 @@ impl Tool for WriteFileTool {
     }
 }
 
+/// Why a file tool refuses text that is the note a clearing left in an
+/// earlier call (see `ConversationHistory::clear_old_tool_results`): a model
+/// that copies the note from the conversation would write it into the file.
+pub(crate) const CLEARED_TEXT_REFUSED: &str =
+    "That text is a note left in the conversation where earlier text was cleared to \
+     save context, not file content. Read the file and use its real text.";
+
 /// What `write_file` with `params` would write, worked out without writing.
 async fn plan_write_file(params: &Value) -> Result<FileWrite, PhazeError> {
     const TOOL: &str = "write_file";
@@ -158,6 +165,9 @@ async fn plan_write_file(params: &Value) -> Result<FileWrite, PhazeError> {
         .get("content")
         .and_then(|v| v.as_str())
         .ok_or_else(|| PhazeError::tool(TOOL, "Missing required parameter: content"))?;
+    if crate::context::is_cleared_input(content) {
+        return Err(PhazeError::tool(TOOL, CLEARED_TEXT_REFUSED));
+    }
 
     let target = writable_target(TOOL, path)?;
     let current = read_current(TOOL, path, &target).await?;

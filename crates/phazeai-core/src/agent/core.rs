@@ -479,6 +479,7 @@ impl Agent {
             if let Some(done) = cleared {
                 let _ = event_tx.send(AgentEvent::ToolResultsCleared {
                     results: done.results,
+                    inputs: done.inputs,
                     tokens_before: done.tokens_before,
                     tokens_after: done.tokens_after,
                 });

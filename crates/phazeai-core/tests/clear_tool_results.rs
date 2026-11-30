@@ -140,6 +140,7 @@ async fn a_long_session_clears_old_reads_instead_of_compacting() {
                 results,
                 tokens_before,
                 tokens_after,
+                ..
             } => Some((*results, *tokens_before, *tokens_after)),
             _ => None,
         })
