@@ -188,6 +188,11 @@ impl Tool for BashTool {
         } else {
             (stdout.into_owned().into(), stderr.into_owned().into())
         };
+        // A line per passing test or per package built says nothing the
+        // summary does not; runs of them are counted instead, and failures,
+        // warnings and summaries stay where they were.
+        let stdout = super::fold::fold_routine_lines(&stdout);
+        let stderr = super::fold::fold_routine_lines(&stderr);
         Ok(serde_json::json!({
             "stdout": crate::text::cut_middle(&stdout, MAX_OUTPUT_BYTES),
             "stderr": crate::text::cut_middle(&stderr, MAX_OUTPUT_BYTES),
