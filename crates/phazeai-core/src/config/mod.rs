@@ -101,7 +101,9 @@ pub struct LlmSettings {
     pub small_model: Option<String>,
     /// How hard Claude models that take it think and write: `low`,
     /// `medium`, `high`, `xhigh` or `max`. Lower costs fewer tokens. Unset:
-    /// the model's own default. Side jobs always ask for `low`.
+    /// the model's own default. Side jobs always ask for `low`. On Ollama,
+    /// `low` makes a thinking model such as Qwen3.5 answer without thinking
+    /// first; any other level leaves the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Minutes to keep Claude's prompt cache warm after it answers, so a

@@ -269,7 +269,8 @@ pub struct ProviderRegistry {
     active_model: String,
     /// The context window to ask Ollama for, when the settings fix one.
     local_window: Option<usize>,
-    /// The effort to ask Claude models for (`[llm] effort`), when set.
+    /// The effort to ask Claude models for (`[llm] effort`), when set. On
+    /// Ollama, `low` also turns thinking off.
     effort: Option<String>,
     /// Minutes to keep Claude's cache warm after an answer
     /// (`[llm] cache_keep_alive_minutes`); `0` turns it off.
@@ -336,7 +337,8 @@ impl ProviderRegistry {
     }
 
     /// Ask Claude models that take it for `effort` (one of
-    /// [`super::EFFORT_LEVELS`]); anything else is ignored.
+    /// [`super::EFFORT_LEVELS`]); anything else is ignored. On Ollama, `low`
+    /// turns a thinking model's thinking off.
     pub fn set_effort(&mut self, effort: &str) {
         let effort = effort.trim().to_ascii_lowercase();
         self.effort = super::EFFORT_LEVELS
@@ -480,6 +482,12 @@ impl ProviderRegistry {
                 let client = super::OllamaClient::new(model)
                     .with_base_url(base_url)
                     .with_context_window(window);
+                // At low effort a thinking model answers without thinking
+                // first: side jobs, and anyone who sets `[llm] effort = "low"`.
+                let client = match self.effort.as_deref() {
+                    Some("low") => client.with_think(false),
+                    _ => client,
+                };
                 let client = if direct {
                     client.without_proxy()
                 } else {

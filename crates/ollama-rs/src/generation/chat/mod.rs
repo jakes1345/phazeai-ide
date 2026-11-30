@@ -15,6 +15,49 @@ use crate::history::MessagesHistory;
 pub type ChatMessageResponseStream =
     std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<ChatMessageResponse, ()>> + Send>>;
 
+/// The responses of a streaming chat, one JSON object to a line.
+///
+/// A network chunk need not hold exactly one line: a fast model (a thinking
+/// one most of all) can put several lines in one chunk, and a long line can
+/// arrive split across two. So the bytes are gathered and cut at each
+/// newline. Dropping the stream stops the reading at the next chunk, which
+/// closes the connection and with it Ollama's generation.
+#[cfg(feature = "stream")]
+fn ndjson_stream(res: reqwest::Response) -> ChatMessageResponseStream {
+    use tokio_stream::StreamExt;
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut bytes = res.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        let send = |line: &[u8]| -> bool {
+            let line = line.trim_ascii();
+            if line.is_empty() {
+                return true;
+            }
+            let item = serde_json::from_slice::<ChatMessageResponse>(line).map_err(|e| {
+                eprintln!("Failed to deserialize response: {}", e);
+            });
+            tx.send(item).is_ok()
+        };
+        while let Some(chunk) = bytes.next().await {
+            let Ok(chunk) = chunk.map_err(|e| eprintln!("Failed to read response: {}", e)) else {
+                let _ = tx.send(Err(()));
+                return;
+            };
+            buf.extend_from_slice(&chunk);
+            while let Some(end) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=end).collect();
+                if !send(&line) {
+                    return;
+                }
+            }
+        }
+        send(&buf);
+    });
+    Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+}
+
 impl Ollama {
     #[cfg_attr(docsrs, doc(cfg(feature = "stream")))]
     #[cfg(feature = "stream")]
@@ -24,8 +67,6 @@ impl Ollama {
         &self,
         request: ChatMessageRequest,
     ) -> crate::error::Result<ChatMessageResponseStream> {
-        use tokio_stream::StreamExt;
-
         let mut request = request;
         request.stream = true;
 
@@ -48,24 +89,7 @@ impl Ollama {
             return Err(res.text().await.unwrap_or_else(|e| e.to_string()).into());
         }
 
-        let stream = Box::new(res.bytes_stream().map(|res| match res {
-            Ok(bytes) => {
-                let res = serde_json::from_slice::<ChatMessageResponse>(&bytes);
-                match res {
-                    Ok(res) => Ok(res),
-                    Err(e) => {
-                        eprintln!("Failed to deserialize response: {}", e);
-                        Err(())
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("Failed to read response: {}", e);
-                Err(())
-            }
-        }));
-
-        Ok(std::pin::Pin::from(stream))
+        Ok(ndjson_stream(res))
     }
 
     /// Chat message generation.
@@ -262,6 +286,10 @@ pub struct ChatMessage {
     /// Tool calls returned by the model (when tools are provided in the request)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ChatToolCall>>,
+    /// What a thinking model thought before answering. Ollama returns it
+    /// apart from `content`, and takes it back on earlier assistant turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
 }
 
 impl ChatMessage {
@@ -271,6 +299,7 @@ impl ChatMessage {
             content,
             images: None,
             tool_calls: None,
+            thinking: None,
         }
     }
 
