@@ -321,9 +321,11 @@ impl ConversationHistory {
     /// worked on keeps its results (the model may be building its answer from
     /// all of them; if that turn alone is too big, the trim behind compaction
     /// shrinks it), and so do the newest [`KEEP_TOOL_RESULTS`] results
-    /// overall. The calls themselves and every reply stay. Results of
-    /// [`NEVER_CLEARED`] tools and short results (under
-    /// [`MIN_CLEARED_BYTES`]) stay too.
+    /// overall. Every reply stays, and so do the calls, except that text a
+    /// successful earlier `write_file` or `edit_file` call wrote (see
+    /// [`WRITTEN_INPUTS`]) is replaced by a note too: the file holds it, and
+    /// the path stays. Results of [`NEVER_CLEARED`] tools and short results
+    /// (under [`MIN_CLEARED_BYTES`]) stay.
     ///
     /// Each clearing changes the conversation from the first cleared result
     /// on, so a provider's prefix cache has to write that part again once.
@@ -345,10 +347,22 @@ impl ConversationHistory {
         let older = results.len().saturating_sub(KEEP_TOOL_RESULTS);
         let this_turn = self.last_turn_start().unwrap_or(0);
         let mut notes = Vec::new();
+        let mut inputs = Vec::new();
         let mut freed = 0usize;
         for &i in results[..older].iter().take_while(|&&i| i < this_turn) {
             let m = &self.messages[i];
-            let call = self.call_for(i);
+            let at = self.call_at(i);
+            let call = at.map(|(m, c)| &self.call_list(m)[c]);
+            // Text a successful call wrote to a file is in the file now; the
+            // path stays, so the model knows which file to read for it.
+            if let (Some((at_message, at_call)), Some(c)) = (at, call) {
+                if super::carried::succeeded(&m.content) {
+                    if let Some(args) = cleared_input(&c.function.name, &c.function.arguments) {
+                        freed += (c.function.arguments.len() - args.len()) / 3;
+                        inputs.push((at_message, at_call, args));
+                    }
+                }
+            }
             if !clearable(call.map(|c| c.function.name.as_str()), &m.content) {
                 continue;
             }
@@ -359,7 +373,11 @@ impl ConversationHistory {
             freed += m.content.len().div_ceil(3) - note.len().div_ceil(3);
             notes.push((i, note));
         }
-        let &(first, _) = notes.first()?;
+        let first = notes
+            .iter()
+            .map(|&(i, _)| i)
+            .chain(inputs.iter().map(|&(m, _, _)| m))
+            .min()?;
         if (freed as f64) < budget as f64 * CLEAR_AT_LEAST_RATIO {
             return None;
         }
@@ -382,23 +400,39 @@ impl ConversationHistory {
         for (i, note) in notes {
             self.messages[i].content = note;
         }
+        let cleared_inputs = inputs.len();
+        for (m, c, args) in inputs {
+            if let Some(call) = self.messages[m]
+                .tool_calls
+                .as_mut()
+                .and_then(|calls| calls.get_mut(c))
+            {
+                call.function.arguments = args;
+            }
+        }
         Some(Cleared {
             results,
+            inputs: cleared_inputs,
             tokens_before,
             tokens_after: self.estimate_tokens(),
         })
     }
 
-    /// The tool call the result at `i` answers: the nearest earlier assistant
-    /// message's call with its id (ids can repeat across replies with some
-    /// providers, so the nearest one is the right one).
-    fn call_for(&self, i: usize) -> Option<&crate::llm::ToolCall> {
+    /// Where the tool call the result at `i` answers is: the index of its
+    /// assistant message and its place among that message's calls. It is the
+    /// nearest earlier call with the result's id (ids can repeat across
+    /// replies with some providers, so the nearest one is the right one).
+    fn call_at(&self, i: usize) -> Option<(usize, usize)> {
         let id = self.messages[i].tool_call_id.as_deref()?;
-        self.messages
-            .iter()
-            .take(i)
-            .rev()
-            .find_map(|m| m.tool_calls.as_ref()?.iter().find(|c| c.id == id))
+        (0..i).rev().find_map(|m| {
+            let c = self.call_list(m).iter().position(|c| c.id == id)?;
+            Some((m, c))
+        })
+    }
+
+    /// The tool calls of the message at `m` (none for most messages).
+    fn call_list(&self, m: usize) -> &[crate::llm::ToolCall] {
+        self.messages[m].tool_calls.as_deref().unwrap_or_default()
     }
 
     pub fn len(&self) -> usize {
@@ -635,10 +669,86 @@ pub fn clearable(tool: Option<&str>, content: &str) -> bool {
         && !tool.is_some_and(|t| NEVER_CLEARED.contains(&t))
 }
 
+/// Tools whose arguments carry text the call wrote to a file, and those
+/// arguments. Once the call has run, the file holds what they wrote (or what
+/// later calls made of it), so a clearing can replace the text with a note
+/// and keep the path: a `write_file` call keeps the whole file it wrote in
+/// the conversation, and every later request sends it again.
+const WRITTEN_INPUTS: &[(&str, &[&str])] = &[
+    ("write_file", &["content"]),
+    ("edit_file", &["old_text", "new_text", "context"]),
+];
+
+/// Written text shorter than this is kept: the note would save next to
+/// nothing.
+pub const MIN_CLEARED_INPUT_BYTES: usize = 300;
+
+/// How a cleared argument starts. The file tools refuse to write one, in case
+/// a model copies it from the conversation into a new call.
+pub const CLEARED_INPUT_PREFIX: &str = "[Cleared to save context: ";
+
+/// Whether `text` is the note a clearing left in place of a call's text.
+pub fn is_cleared_input(text: &str) -> bool {
+    text.starts_with(CLEARED_INPUT_PREFIX) && text.ends_with(']')
+}
+
+/// Whether a clearing could still replace text in the arguments (`input`) of
+/// a call to `tool`. Providers use it, with [`clearable`], to keep a cache
+/// breakpoint where the next clearing will start.
+pub fn clearable_input(tool: &str, input: &serde_json::Value) -> bool {
+    written_keys(tool).iter().any(|k| {
+        input
+            .get(*k)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(worth_clearing)
+    })
+}
+
+fn written_keys(tool: &str) -> &'static [&'static str] {
+    WRITTEN_INPUTS
+        .iter()
+        .find(|(t, _)| *t == tool)
+        .map_or(&[], |(_, keys)| keys)
+}
+
+fn worth_clearing(text: &str) -> bool {
+    text.len() >= MIN_CLEARED_INPUT_BYTES && !is_cleared_input(text)
+}
+
+/// `arguments` (JSON) of a call to `tool` with each written text replaced by
+/// a note, or `None` when there is nothing worth replacing.
+fn cleared_input(tool: &str, arguments: &str) -> Option<String> {
+    let keys = written_keys(tool);
+    if keys.is_empty() {
+        return None;
+    }
+    let mut args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let mut changed = false;
+    for key in keys {
+        if let Some(serde_json::Value::String(text)) = args.get_mut(*key) {
+            if worth_clearing(text) {
+                let lines = text.lines().count();
+                *text = format!(
+                    "{CLEARED_INPUT_PREFIX}{lines} line{} ({} bytes). The call already ran; \
+                     read the file to see what it holds now.]",
+                    if lines == 1 { "" } else { "s" },
+                    text.len()
+                );
+                changed = true;
+            }
+        }
+    }
+    let args = args.to_string();
+    (changed && args.len() < arguments.len()).then_some(args)
+}
+
 /// What a clearing did, for the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cleared {
+    /// Tool results replaced by a note.
     pub results: usize,
+    /// Tool calls whose written text was replaced by a note.
+    pub inputs: usize,
     pub tokens_before: usize,
     pub tokens_after: usize,
 }
@@ -1214,6 +1324,152 @@ mod tests {
             h.add_tool_result(&id, line.repeat(bytes / line.len() + 1));
         }
         h
+    }
+
+    /// `n` turns, each a question and one call to `tool` with `args`,
+    /// answered with `result`.
+    fn calls(
+        n: usize,
+        tool: &str,
+        args: impl Fn(usize) -> String,
+        result: &str,
+    ) -> ConversationHistory {
+        let mut h = ConversationHistory::new().with_system_prompt("sys");
+        for i in 0..n {
+            h.add_user_message(format!("change file {i}"));
+            let id = format!("w{i}");
+            h.add_message(call_with(&id, tool, &args(i)));
+            h.add_tool_result(&id, result.to_string());
+        }
+        h
+    }
+
+    /// The text of a file `i` of about `bytes` bytes.
+    fn file_text(i: usize, bytes: usize) -> String {
+        let line = format!("pub fn f{i}() -> usize {{ {i} }} // padding padding\n");
+        line.repeat(bytes / line.len() + 1)
+    }
+
+    fn written(i: usize) -> String {
+        serde_json::json!({ "path": format!("src/f{i}.rs"), "content": file_text(i, 3000) })
+            .to_string()
+    }
+
+    const WROTE: &str = "{\"path\":\"src/f.rs\",\"bytes_written\":3000,\"success\":true}";
+
+    #[test]
+    fn the_text_of_old_writes_and_edits_becomes_a_note_and_the_path_stays() {
+        let mut h = calls(8, "write_file", written, WROTE);
+        let budget = h.estimate_tokens();
+        let done = h.clear_old_tool_results(budget).expect("cleared");
+        // The results are short and stay; the written text goes.
+        assert_eq!((done.results, done.inputs), (0, 8 - KEEP_TOOL_RESULTS));
+        assert!(done.tokens_after < done.tokens_before / 2, "{done:?}");
+        assert_eq!(done.tokens_after, h.estimate_tokens());
+
+        let msgs = h.get_conversation_messages();
+        let writes: Vec<&ToolCall> = msgs
+            .iter()
+            .filter_map(|m| m.tool_calls.as_ref()?.first())
+            .collect();
+        assert_eq!(writes.len(), 8);
+        for (i, call) in writes.iter().enumerate() {
+            let args: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
+            assert_eq!(args["path"], format!("src/f{i}.rs"));
+            let content = args["content"].as_str().unwrap();
+            if i < 8 - KEEP_TOOL_RESULTS {
+                assert!(is_cleared_input(content), "{content}");
+                assert!(content.contains("read the file"), "{content}");
+                assert!(content.contains(&format!("({} bytes)", file_text(i, 3000).len())));
+            } else {
+                assert_eq!(content, file_text(i, 3000));
+            }
+        }
+
+        // An edit keeps its path and flags; its old and new text go.
+        let mut h = calls(
+            8,
+            "edit_file",
+            |i| {
+                serde_json::json!({
+                    "path": format!("src/f{i}.rs"),
+                    "old_text": file_text(i, 1500),
+                    "new_text": file_text(i + 100, 1500),
+                    "replace_all": true,
+                })
+                .to_string()
+            },
+            "{\"success\":true,\"replacements\":1}",
+        );
+        let done = h
+            .clear_old_tool_results(h.estimate_tokens())
+            .expect("cleared");
+        assert_eq!(done.inputs, 8 - KEEP_TOOL_RESULTS);
+        let msgs = h.get_conversation_messages();
+        let first = &msgs[1].tool_calls.as_ref().unwrap()[0];
+        let args: serde_json::Value = serde_json::from_str(&first.function.arguments).unwrap();
+        assert_eq!(args["path"], "src/f0.rs");
+        assert_eq!(args["replace_all"], true);
+        assert!(is_cleared_input(args["old_text"].as_str().unwrap()));
+        assert!(is_cleared_input(args["new_text"].as_str().unwrap()));
+        // The calls still name the files they changed, for a summary.
+        assert!(!clearable_input("edit_file", &args));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_its_text_and_short_or_other_arguments_stay() {
+        let mut h = calls(
+            8,
+            "write_file",
+            written,
+            "Error: write_file: permission denied",
+        );
+        assert_eq!(h.clear_old_tool_results(h.estimate_tokens()), None);
+
+        // Short text, and the arguments of tools that write nothing, stay.
+        let small = |i: usize| {
+            serde_json::json!({ "path": format!("src/f{i}.rs"), "content": "fn main() {}\n" })
+                .to_string()
+        };
+        assert_eq!(cleared_input("write_file", &small(0)), None);
+        assert_eq!(cleared_input("bash", &written(0)), None);
+        assert_eq!(cleared_input("write_file", "not json"), None);
+        assert!(clearable_input(
+            "write_file",
+            &serde_json::from_str(&written(0)).unwrap()
+        ));
+        assert!(!clearable_input(
+            "bash",
+            &serde_json::from_str(&written(0)).unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_batch_counts_cleared_text_and_cleared_output_together() {
+        // Long reads and long writes, alternating: each kind alone frees
+        // part of the batch.
+        let mut h = ConversationHistory::new().with_system_prompt("sys");
+        for i in 0..8 {
+            h.add_user_message(format!("step {i}"));
+            let id = format!("c{i}");
+            if i % 2 == 0 {
+                h.add_message(call_with(
+                    &id,
+                    "read_file",
+                    &format!("{{\"path\":\"src/f{i}.rs\"}}"),
+                ));
+                h.add_tool_result(&id, file_text(i, 3000));
+            } else {
+                h.add_message(call_with(&id, "write_file", &written(i)));
+                h.add_tool_result(&id, WROTE.to_string());
+            }
+        }
+        let done = h
+            .clear_old_tool_results(h.estimate_tokens())
+            .expect("cleared");
+        assert_eq!((done.results, done.inputs), (3, 2));
+        // Nothing is left for a second batch until the conversation grows.
+        assert_eq!(h.clear_old_tool_results(h.estimate_tokens()), None);
     }
 
     #[test]

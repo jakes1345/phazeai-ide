@@ -760,13 +760,15 @@ fn handle_agent_event(state: &mut AppState, event: AgentEvent) {
         }
         AgentEvent::ToolResultsCleared {
             results,
+            inputs,
             tokens_before,
             tokens_after,
         } => {
             state.system(format!(
-                "Cleared {results} old tool output{} to stay within the context budget \
-                 (~{tokens_before} → ~{tokens_after} tokens). The agent can run them again.",
-                if results == 1 { "" } else { "s" }
+                "Cleared {} to stay within the context budget \
+                 (~{tokens_before} → ~{tokens_after} tokens). The agent can run them again \
+                 or read the files.",
+                phazeai_core::cleared_summary(results, inputs)
             ));
         }
         AgentEvent::CallUsage(usage) => {

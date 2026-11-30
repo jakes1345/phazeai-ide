@@ -646,6 +646,37 @@ Built:
   check -p phazeai-core` (257 build steps) 3,144 → 45 (**-98.6%**); `go test
   -v strings` 2,435 → 41 (**-98.3%**); a nine-test `pytest -v` run 409 → 202
   (**-50.6%**). The benches run no tests, so they are unchanged.
+
+### T21: text written to files cleared from old calls
+Built:
+- **The problem.** T9 clears old tool *results*, but the calls stay whole.
+  A `write_file` call carries the whole file it wrote, and an `edit_file`
+  call the old and new text, so every later request sends them again, long
+  after the file holds them. A `write_file` result is one short line, so
+  T9 never touches these.
+- **The change** (`clear_old_tool_results` in `context/history.rs`). The same
+  batch that clears old results also replaces, in calls it may clear, the
+  `content` of `write_file` and the `old_text`, `new_text` and `context` of
+  `edit_file` (each 300 bytes or more) with a note: how many lines and bytes
+  were there, and to read the file to see what it holds now. Only calls
+  that succeeded are touched (a failed write's text is not in the file).
+  The path and the other arguments stay, so the arguments are still valid
+  JSON, the model still knows which file it changed, and a summary still
+  lists it (`carried.rs`). `write_file` and `edit_file` refuse text that is
+  such a note, in case a model copies one into a new call. The batch's
+  rules are unchanged: its saving now counts both kinds, and the Claude
+  cache horizon (T17) can sit before a call as well as before a result.
+- **Works with every provider:** it changes what the conversation holds,
+  not how one provider is called. Small local windows gain most, since
+  written files fill them fastest.
+- **Measured** on a session built from real files of this repository: each
+  task reads a file, writes a new 9 to 38 KB file, edits it twice and runs
+  the tests, with clearing before every request as the agent runs it. At a
+  24,000-token budget, the same 10 requests send 118,281 → 73,797 tokens
+  (**-37.6%**), and the first summary comes at request 61 instead of 10. At
+  120,000, the same 66 requests send 2,924,743 → 1,911,555 (**-34.6%**), and
+  200 requests in, no summary is due yet (`main` needs one at 66). The
+  benches clear no writes, so they are unchanged.
 ### Not adopted
 - **LLMLingua-style prompt compression.** Its own follow-up work reports poor
   results on code, it needs a second model, and its rewrites break cache
@@ -677,6 +708,7 @@ Rerun the bench after each PR and add a row. Real numbers only.
 | T18: cache kept warm while you read | 47,392 | -61.4% | 90.2% | 1,251 of 1,292 | The benches run requests back to back, so they are unchanged. Long-session bench with a pause before each question: Claude bill 74,564 → **42,379 (-43.2%)** at 7-minute pauses, → 45,444 (**-39.1%**) at 12; **+4.5%** when every reply comes after the 15-minute window. |
 | T19: relative project paths | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | Against `main` before it: **-0.4%** sent, Claude bill 10,084 → **10,025 (-0.6%)**. A `find` of this repository's 336 source files: 7,281 → 4,257 tokens (**-41.5%**). |
 | T20: passing tests and build steps folded | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches run no tests, so they are unchanged. Real `cargo test` of the core crate: 7,624 → 147 tokens (**-98.1%**), and it no longer hits the output cap; fresh `cargo check`: 3,144 → 45 (**-98.6%**); `go test -v`: 2,435 → 41 (**-98.3%**). |
+| T21: written text cleared from old calls | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches clear no writes, so they are unchanged. A session of real file writes and edits: the same requests send **-37.6%** at a 24,000-token budget (first summary at request 61, not 10) and **-34.6%** at 120,000 (none due by request 200, not 66). |
 
 ## 6. Proposed separately: a built-in local runtime and Hugging Face models
 

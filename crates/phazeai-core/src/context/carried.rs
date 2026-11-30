@@ -161,7 +161,8 @@ fn answered(messages: &[Message]) -> Vec<(&crate::llm::ToolCall, &str)> {
     out
 }
 
-fn succeeded(result: &str) -> bool {
+/// Whether a tool result says the call did its work.
+pub(super) fn succeeded(result: &str) -> bool {
     !FAILED.iter().any(|p| result.starts_with(p))
 }
 

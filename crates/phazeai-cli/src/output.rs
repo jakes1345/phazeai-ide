@@ -99,11 +99,13 @@ pub fn stream_event(event: &AgentEvent) -> Option<Value> {
         }),
         AgentEvent::ToolResultsCleared {
             results,
+            inputs,
             tokens_before,
             tokens_after,
         } => json!({
             "type": "tool_results_cleared",
             "results": results,
+            "inputs": inputs,
             "tokens_before": tokens_before,
             "tokens_after": tokens_after,
         }),

@@ -10,7 +10,10 @@ pub mod system_prompt;
 
 pub use builder::ContextBuilder;
 pub use history::SUMMARY_HEADING;
-pub use history::{clearable, Cleared, ConversationHistory, CLEARED_PREFIX, MIN_CLEARED_BYTES};
+pub use history::{
+    clearable, clearable_input, is_cleared_input, Cleared, ConversationHistory,
+    CLEARED_INPUT_PREFIX, CLEARED_PREFIX, MIN_CLEARED_BYTES, MIN_CLEARED_INPUT_BYTES,
+};
 pub use persistence::{ConversationMetadata, ConversationStore, SavedConversation, SavedMessage};
 pub use repo_map::RepoMapGenerator;
 pub use system_prompt::{collect_git_info, ProjectType, SystemPromptBuilder};

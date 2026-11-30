@@ -53,7 +53,10 @@ pub enum AgentEvent {
     /// Old tool results were replaced by one-line notes to stay well within
     /// the context budget (see `ConversationHistory::clear_old_tool_results`).
     ToolResultsCleared {
+        /// Tool results replaced by a note.
         results: usize,
+        /// Calls whose text written to a file was replaced by a note.
+        inputs: usize,
         tokens_before: usize,
         tokens_after: usize,
     },
@@ -82,4 +85,22 @@ pub enum AgentEvent {
         url: String,
         error: String,
     },
+}
+
+/// What a clearing of old tool output cleared, for a notice: "3 old tool
+/// outputs and the text of 2 earlier file writes".
+pub fn cleared_summary(results: usize, inputs: usize) -> String {
+    let outputs = format!(
+        "{results} old tool output{}",
+        if results == 1 { "" } else { "s" }
+    );
+    let writes = format!(
+        "the text of {inputs} earlier file write{}",
+        if inputs == 1 { "" } else { "s" }
+    );
+    match (results, inputs) {
+        (_, 0) => outputs,
+        (0, _) => writes,
+        _ => format!("{outputs} and {writes}"),
+    }
 }

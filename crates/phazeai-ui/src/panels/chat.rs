@@ -830,13 +830,14 @@ fn send_to_ai(job: SendToAiJob) {
                         }
                         AgentEvent::ToolResultsCleared {
                             results,
+                            inputs,
                             tokens_before,
                             tokens_after,
                         } => {
                             let _ = update_tx.send(ChatUpdate::Notice(format!(
-                                "Cleared {results} old tool output{} to stay within the \
-                                 context budget (~{tokens_before} → ~{tokens_after} tokens)",
-                                if results == 1 { "" } else { "s" }
+                                "Cleared {} to stay within the context budget \
+                                 (~{tokens_before} → ~{tokens_after} tokens)",
+                                phazeai_core::cleared_summary(results, inputs)
                             )));
                         }
                         AgentEvent::CallUsage(usage) => {

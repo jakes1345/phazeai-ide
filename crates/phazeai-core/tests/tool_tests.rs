@@ -220,6 +220,47 @@ async fn test_write_file_overwrite() {
     assert_eq!(written_content, new_content);
 }
 
+/// A note the conversation keeps where an earlier call's text was cleared
+/// is never written into a file, by `write_file` or `edit_file`.
+#[tokio::test]
+async fn a_cleared_text_note_is_never_written_to_a_file() {
+    let temp_dir = TempDir::new().unwrap();
+    let test_dir = create_test_files(&temp_dir).await;
+    let test_path = test_dir.join("test.txt");
+    let path = test_path.to_string_lossy().to_string();
+    let before = tokio::fs::read_to_string(&test_path).await.unwrap();
+    let note = format!(
+        "{}12 lines (420 bytes). The call already ran; read the file to see what it \
+         holds now.]",
+        phazeai_core::context::CLEARED_INPUT_PREFIX
+    );
+
+    let wrote = WriteFileTool
+        .execute(json!({ "path": path, "content": note }))
+        .await;
+    assert!(wrote.unwrap_err().to_string().contains("not file content"));
+    let edited = EditTool
+        .execute(json!({ "path": path, "old_text": before.clone(), "new_text": note }))
+        .await;
+    assert!(edited.unwrap_err().to_string().contains("not file content"));
+    let edited = EditTool
+        .execute(json!({ "path": path, "old_text": note, "new_text": "x" }))
+        .await;
+    assert!(edited.unwrap_err().to_string().contains("not file content"));
+    assert_eq!(tokio::fs::read_to_string(&test_path).await.unwrap(), before);
+
+    // Text that only mentions the note, like this test, is written.
+    let mention = format!("let note = \"{note}\";\n");
+    WriteFileTool
+        .execute(json!({ "path": path, "content": mention }))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(&test_path).await.unwrap(),
+        mention
+    );
+}
+
 #[tokio::test]
 async fn test_write_file_create_parent_dirs() {
     let temp_dir = TempDir::new().unwrap();
