@@ -24,6 +24,10 @@ pub struct ChatMessageRequest {
     /// default: 5 minutes).
     #[serde(skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub keep_alive: Option<KeepAlive>,
+    /// Whether a thinking model thinks before it answers. Unset: the
+    /// model's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<bool>,
     pub(crate) stream: bool,
 }
 
@@ -37,6 +41,7 @@ impl ChatMessageRequest {
             format: None,
             tools: None,
             keep_alive: None,
+            think: None,
             // Stream value will be overwritten by Ollama::send_chat_messages_stream() and Ollama::send_chat_messages() methods
             stream: false,
         }
@@ -63,6 +68,12 @@ impl ChatMessageRequest {
     /// How long the model stays loaded after this request.
     pub fn keep_alive(mut self, keep_alive: KeepAlive) -> Self {
         self.keep_alive = Some(keep_alive);
+        self
+    }
+
+    /// Turn a thinking model's thinking on or off for this request.
+    pub fn think(mut self, think: bool) -> Self {
+        self.think = Some(think);
         self
     }
 

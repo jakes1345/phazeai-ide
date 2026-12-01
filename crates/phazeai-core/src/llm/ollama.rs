@@ -18,6 +18,9 @@ pub struct OllamaClient {
     model: String,
     base_url: String,
     num_ctx: Option<u32>,
+    /// Whether a thinking model thinks first (`with_think`). Unset: the
+    /// model's own default, which is on for Qwen3.5.
+    think: Option<bool>,
 }
 
 /// How long Ollama keeps the model loaded after a request. Its default, five
@@ -38,7 +41,15 @@ impl OllamaClient {
             model: model.into(),
             base_url,
             num_ctx: None,
+            think: None,
         }
+    }
+
+    /// Turn a thinking model's thinking on or off. Off answers sooner and
+    /// spends none of the context window on thinking, for short jobs.
+    pub fn with_think(mut self, think: bool) -> Self {
+        self.think = Some(think);
+        self
     }
 
     /// Run the model with a `tokens` context window (`num_ctx`). The same
@@ -61,6 +72,9 @@ impl OllamaClient {
         }
         if !tools.is_empty() {
             request = request.tools(Self::build_tool_defs(tools));
+        }
+        if let Some(think) = self.think {
+            request = request.think(think);
         }
         request
     }
@@ -89,53 +103,70 @@ impl OllamaClient {
         self
     }
 
-    /// Convert PhazeAI messages to ollama-rs ChatMessages
+    /// Convert PhazeAI messages to ollama-rs ChatMessages.
+    ///
+    /// The thinking of an assistant turn goes back only after the last
+    /// message the user wrote, in the tool loop under way: that is where
+    /// Qwen's chat template keeps it, and earlier thinking would only fill
+    /// the context window.
     fn to_ollama_messages(messages: &[Message]) -> Vec<OllamaChatMessage> {
+        let loop_start = messages
+            .iter()
+            .rposition(|m| m.role == Role::User && m.tool_call_id.is_none());
         messages
             .iter()
-            .map(|m| {
-                if m.tool_call_id.is_some() {
-                    // Tool result message
-                    OllamaChatMessage::tool(m.content.clone())
-                } else if let Some(ref tool_calls) = m.tool_calls {
-                    // Assistant message with tool calls — send as assistant with content
-                    // The tool_calls are serialized via ChatMessage.tool_calls automatically
-                    let mut msg = OllamaChatMessage::assistant(m.content.clone());
-                    let tc_vec: Vec<ChatToolCall> = tool_calls
-                        .iter()
-                        .map(|tc| {
-                            let args: Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or(Value::Object(Default::default()));
-                            ChatToolCall {
-                                function: ChatToolFunction {
-                                    name: tc.function.name.clone(),
-                                    arguments: args,
-                                },
-                            }
-                        })
-                        .collect();
-                    msg.tool_calls = Some(tc_vec);
-                    msg
-                } else {
-                    let role = match m.role {
-                        Role::User => MessageRole::User,
-                        Role::Assistant => MessageRole::Assistant,
-                        Role::System => MessageRole::System,
-                    };
-                    let msg = OllamaChatMessage::new(role, m.content.clone());
-                    if m.images.is_empty() {
-                        msg
-                    } else {
-                        msg.with_images(
-                            m.images
-                                .iter()
-                                .map(|img| Image::from_base64(img.data.clone()))
-                                .collect(),
-                        )
-                    }
+            .enumerate()
+            .map(|(i, m)| {
+                let mut msg = Self::to_ollama_message(m);
+                if loop_start.is_none_or(|start| i > start) && m.role == Role::Assistant {
+                    msg.thinking = m.reasoning.clone();
                 }
+                msg
             })
             .collect()
+    }
+
+    fn to_ollama_message(m: &Message) -> OllamaChatMessage {
+        if m.tool_call_id.is_some() {
+            // Tool result message
+            OllamaChatMessage::tool(m.content.clone())
+        } else if let Some(ref tool_calls) = m.tool_calls {
+            // Assistant message with tool calls — send as assistant with content
+            // The tool_calls are serialized via ChatMessage.tool_calls automatically
+            let mut msg = OllamaChatMessage::assistant(m.content.clone());
+            let tc_vec: Vec<ChatToolCall> = tool_calls
+                .iter()
+                .map(|tc| {
+                    let args: Value = serde_json::from_str(&tc.function.arguments)
+                        .unwrap_or(Value::Object(Default::default()));
+                    ChatToolCall {
+                        function: ChatToolFunction {
+                            name: tc.function.name.clone(),
+                            arguments: args,
+                        },
+                    }
+                })
+                .collect();
+            msg.tool_calls = Some(tc_vec);
+            msg
+        } else {
+            let role = match m.role {
+                Role::User => MessageRole::User,
+                Role::Assistant => MessageRole::Assistant,
+                Role::System => MessageRole::System,
+            };
+            let msg = OllamaChatMessage::new(role, m.content.clone());
+            if m.images.is_empty() {
+                msg
+            } else {
+                msg.with_images(
+                    m.images
+                        .iter()
+                        .map(|img| Image::from_base64(img.data.clone()))
+                        .collect(),
+                )
+            }
+        }
     }
 
     /// Build tool definitions JSON array from PhazeAI ToolDefinitions
@@ -197,7 +228,8 @@ impl LlmClient for OllamaClient {
             Message::assistant(content)
         } else {
             Message::assistant_with_tools(content, tool_calls)
-        };
+        }
+        .with_reasoning(chat_msg.thinking.unwrap_or_default());
 
         // Extract usage from final_data. Ollama reports no cache count:
         // `prompt_eval_count` is the prompt tokens it evaluated, so a prefix it
@@ -222,6 +254,9 @@ impl LlmClient for OllamaClient {
             let response = self.chat(messages, tools).await?;
             let (tx, rx) = mpsc::unbounded();
 
+            if let Some(reasoning) = &response.message.reasoning {
+                let _ = tx.unbounded_send(StreamEvent::ReasoningDelta(reasoning.clone()));
+            }
             if !response.message.content.is_empty() {
                 let _ = tx.unbounded_send(StreamEvent::TextDelta(response.message.content.clone()));
             }
@@ -264,6 +299,11 @@ impl LlmClient for OllamaClient {
                 match result {
                     Ok(response) => {
                         if let Some(msg) = &response.message {
+                            if let Some(thinking) = msg.thinking.as_ref().filter(|t| !t.is_empty())
+                            {
+                                let _ = tx
+                                    .unbounded_send(StreamEvent::ReasoningDelta(thinking.clone()));
+                            }
                             if !msg.content.is_empty() {
                                 let _ =
                                     tx.unbounded_send(StreamEvent::TextDelta(msg.content.clone()));
@@ -287,5 +327,185 @@ impl LlmClient for OllamaClient {
         });
 
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve one response from a real local socket, writing each of `parts`
+    /// as its own network chunk.
+    async fn serve_once(parts: Vec<String>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            for part in parts {
+                sock.write_all(part.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+            sock.shutdown().await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn line(message: serde_json::Value, done: bool) -> String {
+        let mut v = serde_json::json!({
+            "model": "qwen3.5:9b",
+            "created_at": "2026-11-30T12:00:00Z",
+            "message": message,
+            "done": done,
+        });
+        if done {
+            for (k, n) in [
+                ("total_duration", 10),
+                ("prompt_eval_count", 12),
+                ("prompt_eval_duration", 1),
+                ("eval_count", 7),
+                ("eval_duration", 1),
+            ] {
+                v[k] = n.into();
+            }
+        }
+        format!("{v}\n")
+    }
+
+    fn thinking(text: &str) -> String {
+        line(
+            serde_json::json!({"role": "assistant", "content": "", "thinking": text}),
+            false,
+        )
+    }
+
+    fn answer(text: &str, done: bool) -> String {
+        line(
+            serde_json::json!({"role": "assistant", "content": text}),
+            done,
+        )
+    }
+
+    async fn streamed(client: OllamaClient) -> (String, String) {
+        let mut rx = client
+            .chat_stream(&[Message::user("hi")], &[])
+            .await
+            .unwrap();
+        let (mut reasoning, mut text) = (String::new(), String::new());
+        while let Some(ev) = rx.next().await {
+            match ev {
+                StreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                StreamEvent::TextDelta(t) => text.push_str(&t),
+                StreamEvent::Error(e) => panic!("{e}"),
+                StreamEvent::Done => break,
+                _ => {}
+            }
+        }
+        (reasoning, text)
+    }
+
+    #[tokio::test]
+    async fn thinking_streams_as_reasoning_and_the_answer_as_text() {
+        let parts = vec![
+            thinking("Two plus "),
+            thinking("two."),
+            answer("Four", false),
+            answer(".", true),
+        ];
+        let base = serve_once(parts).await;
+        let client = OllamaClient::new("qwen3.5:9b")
+            .with_base_url(base)
+            .without_proxy();
+        assert_eq!(
+            streamed(client).await,
+            ("Two plus two.".into(), "Four.".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn lines_that_share_or_split_a_network_chunk_all_arrive() {
+        // A fast model puts several lines in one chunk, and a long line can
+        // be cut across two.
+        let whole = [
+            thinking("a"),
+            thinking("b"),
+            answer("Hello", false),
+            answer(" there", true),
+        ]
+        .concat();
+        let cut = whole.len() - 20;
+        let parts = vec![whole[..cut].to_string(), whole[cut..].to_string()];
+        let base = serve_once(parts).await;
+        let client = OllamaClient::new("qwen3.5:9b")
+            .with_base_url(base)
+            .without_proxy();
+        assert_eq!(streamed(client).await, ("ab".into(), "Hello there".into()));
+    }
+
+    #[tokio::test]
+    async fn a_whole_reply_keeps_its_thinking_as_reasoning() {
+        let body = line(
+            serde_json::json!({"role": "assistant", "content": "Four.", "thinking": "Two plus two."}),
+            true,
+        );
+        let base = serve_once(vec![body]).await;
+        let client = OllamaClient::new("qwen3.5:9b")
+            .with_base_url(base)
+            .without_proxy();
+        let reply = client.chat(&[Message::user("hi")], &[]).await.unwrap();
+        assert_eq!(reply.message.content, "Four.");
+        assert_eq!(reply.message.reasoning.as_deref(), Some("Two plus two."));
+        let usage = reply.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 7));
+    }
+
+    #[test]
+    fn think_is_sent_only_when_set() {
+        let body = |client: &OllamaClient| {
+            serde_json::to_value(client.request(&[Message::user("hi")], &[])).unwrap()
+        };
+        let default = OllamaClient::new("qwen3.5:9b");
+        assert!(
+            body(&default).get("think").is_none(),
+            "unset leaves the model's own default"
+        );
+        assert_eq!(body(&default.with_think(false))["think"], false);
+    }
+
+    #[test]
+    fn thinking_goes_back_only_in_the_tool_loop_under_way() {
+        let call = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: "{\"path\":\"a.rs\"}".into(),
+            },
+        };
+        let messages = vec![
+            Message::system("sys"),
+            Message::user("first"),
+            Message::assistant("old answer").with_reasoning("old thinking"),
+            Message::user("second"),
+            Message::assistant_with_tools("", vec![call]).with_reasoning("plan the read"),
+            Message::tool_result("c1", "fn main() {}"),
+        ];
+        let sent = OllamaClient::to_ollama_messages(&messages);
+        let thinking: Vec<Option<&str>> = sent.iter().map(|m| m.thinking.as_deref()).collect();
+        assert_eq!(
+            thinking,
+            vec![None, None, None, None, Some("plan the read"), None]
+        );
+        let json = serde_json::to_value(&sent[2]).unwrap();
+        assert!(
+            json.get("thinking").is_none(),
+            "no empty thinking field on the wire"
+        );
     }
 }
