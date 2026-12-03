@@ -12,6 +12,22 @@ const READ_MAX_LINES: usize = 2000;
 const READ_MAX_BYTES: usize = 50 * 1024;
 /// Characters of one line a read keeps.
 const READ_MAX_LINE_CHARS: usize = 2000;
+/// A read numbers its first line and every line whose number is a multiple
+/// of this; the lines between start with a bare tab. Numbering every line
+/// costs about 15% more tokens than the text alone, numbering every tenth
+/// about 4%, and the model can still count to any line from the nearest
+/// number. Edits match text, not numbers, so they are unaffected.
+pub const NUMBER_EVERY: usize = 10;
+
+/// Line `n` (1-based) of a read whose first shown line is `first`, as the
+/// model sees it: `n\tline` when it carries its number, `\tline` otherwise.
+pub fn shown_line(n: usize, first: usize, line: &str) -> String {
+    if n == first || n.is_multiple_of(NUMBER_EVERY) {
+        format!("{n}\t{line}")
+    } else {
+        format!("\t{line}")
+    }
+}
 
 pub struct ReadFileTool;
 
@@ -22,7 +38,7 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file, with line numbers. Returns at most 2000 lines; use offset and limit for the rest."
+        "Read a file. The first line and every 10th line start with their number, the rest with a tab. Returns at most 2000 lines; use offset and limit for the rest."
     }
 
     fn is_concurrency_safe(&self) -> bool {
@@ -90,7 +106,7 @@ impl Tool for ReadFileTool {
                 }
                 None => line,
             };
-            let numbered = format!("{}\t{}", i + 1, line);
+            let numbered = shown_line(i + 1, offset + 1, line);
             if shown > 0 && selected.len() + numbered.len() + 1 > READ_MAX_BYTES {
                 break;
             }
