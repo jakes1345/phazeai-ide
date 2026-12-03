@@ -677,6 +677,21 @@ Built:
   120,000, the same 66 requests send 2,924,743 → 1,911,555 (**-34.6%**), and
   200 requests in, no summary is due yet (`main` needs one at 66). The
   benches clear no writes, so they are unchanged.
+### T23: grep hits without their indentation
+Built:
+- **The problem.** A `grep` hit showed its line as the file has it, leading
+  spaces and all. The hit is there to show where a match is, not how deep it
+  is nested, and the spaces cost tokens on every line.
+- **The change** (`grep` in `tools/render.rs`). Each hit's leading whitespace
+  is dropped from what the model reads; the tool's raw result is unchanged.
+  An edit that copies the text still matches, since edits look for the text
+  anywhere in the line, and `read_file` still shows the indentation. The
+  tool's description is left alone, so the change costs nothing per request.
+- **Works with every provider:** it changes what a tool returns.
+- **Measured** with the o200k tokenizer on 10 typical searches of this
+  repository (up to 100 hits each, as the tool returns them): 14,058 →
+  13,447 tokens (**-4.3%**), up to -6.5% where hits sit deep in code. The
+  benches grep little, so they move by about 0.1%.
 ### Not adopted
 - **LLMLingua-style prompt compression.** Its own follow-up work reports poor
   results on code, it needs a second model, and its rewrites break cache
@@ -709,6 +724,7 @@ Rerun the bench after each PR and add a row. Real numbers only.
 | T19: relative project paths | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | Against `main` before it: **-0.4%** sent, Claude bill 10,084 → **10,025 (-0.6%)**. A `find` of this repository's 336 source files: 7,281 → 4,257 tokens (**-41.5%**). |
 | T20: passing tests and build steps folded | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches run no tests, so they are unchanged. Real `cargo test` of the core crate: 7,624 → 147 tokens (**-98.1%**), and it no longer hits the output cap; fresh `cargo check`: 3,144 → 45 (**-98.6%**); `go test -v`: 2,435 → 41 (**-98.3%**). |
 | T21: written text cleared from old calls | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches clear no writes, so they are unchanged. A session of real file writes and edits: the same requests send **-37.6%** at a 24,000-token budget (first summary at request 61, not 10) and **-34.6%** at 120,000 (none due by request 200, not 66). |
+| T23: grep hits without indentation | 47,188 | -61.6% | 90.3% | 1,251 of 1,292 | Against `main` before it: **-0.05%** sent, Claude bill 10,025 → **10,020**; long-session bill 39,314 → **39,258 (-0.1%)**. Ten real searches of this repository: 14,058 → 13,447 tokens (**-4.3%**). |
 
 ## 6. Proposed separately: a built-in local runtime and Hugging Face models
 
