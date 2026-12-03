@@ -8,11 +8,13 @@
 //! changed lines rather than the file.
 //!
 //! [`change_note`] compares the two `read_file` results as the model saw
-//! them. Each line of a result starts with its line number (`12\tcode`), so
-//! the numbers are set aside and the text alone is compared: a line added
-//! near the top would otherwise make every later line look changed. The
-//! numbers come back on the added lines, so the model knows where they now
-//! sit.
+//! them. A result numbers its first line and every tenth (`12\tcode`) and
+//! starts the lines between with a bare tab (`\tcode`), so each line's number
+//! is counted on from the last one given, then set aside, and the text alone
+//! is compared: a line added near the top would otherwise make every later
+//! line look changed. The numbers come back on the added lines, so the model
+//! knows where they now sit. Results from before that change, with every
+//! line numbered, read the same way.
 
 use similar::{DiffTag, TextDiff};
 use std::fmt::Write as _;
@@ -27,8 +29,8 @@ const MAX_SHARE: f64 = 0.5;
 /// it. `None` when nothing differs or when the note would not be much
 /// shorter than `new` itself.
 pub fn change_note(earlier_id: &str, old: &str, new: &str) -> Option<String> {
-    let old_lines: Vec<Line> = old.lines().map(Line::parse).collect();
-    let new_lines: Vec<Line> = new.lines().map(Line::parse).collect();
+    let old_lines = Line::parse_all(old);
+    let new_lines = Line::parse_all(new);
     let old_text: Vec<&str> = old_lines.iter().map(|l| l.text).collect();
     let new_text: Vec<&str> = new_lines.iter().map(|l| l.text).collect();
     let diff = TextDiff::configure().diff_slices(&old_text, &new_text);
@@ -86,6 +88,37 @@ struct Line<'a> {
 }
 
 impl<'a> Line<'a> {
+    /// Every line of a result, numbered: a line that gives no number of its
+    /// own (`\tcode`) is the one after the line before it. The closing note,
+    /// which starts with no tab, has none.
+    fn parse_all(result: &'a str) -> Vec<Line<'a>> {
+        let mut next: Option<u64> = None;
+        result
+            .lines()
+            .map(|raw| {
+                let line = Line::parse(raw);
+                if line.number.is_some() {
+                    next = line.number.map(|n| n + 1);
+                    return line;
+                }
+                match (raw.strip_prefix('\t'), next) {
+                    (Some(text), Some(n)) => {
+                        next = Some(n + 1);
+                        Line {
+                            number: Some(n),
+                            text,
+                        }
+                    }
+                    _ => {
+                        next = None;
+                        line
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// One line on its own: its number when it gives one (`12\tcode`).
     fn parse(line: &'a str) -> Self {
         if let Some((number, text)) = line.split_once('\t') {
             if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
@@ -125,8 +158,19 @@ fn span(lines: &[Line], range: &std::ops::Range<usize>) -> String {
 mod tests {
     use super::*;
 
-    /// A file as `read_file` shows it: numbered lines from `first`.
+    /// A file as `read_file` shows it, from line `first`.
     fn shown(lines: &[&str], first: u64) -> String {
+        let first = first as usize;
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| crate::tools::file::shown_line(first + i, first, l))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The same file with every line numbered, as reads were shown before.
+    fn shown_all_numbered(lines: &[&str], first: u64) -> String {
         lines
             .iter()
             .enumerate()
@@ -238,6 +282,39 @@ mod tests {
         let new = shown(&after.iter().map(String::as_str).collect::<Vec<_>>(), 1);
         let note = change_note("c1", &old, &new).unwrap();
         assert!(note.contains("@@ -0,0 +1,1 @@\n+1\t// header"), "{note}");
+    }
+
+    #[test]
+    fn lines_between_numbers_are_counted_on_from_the_last_number() {
+        let lines = file(25);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let sparse = shown(&refs, 7);
+        let parsed = Line::parse_all(&sparse);
+        let numbers: Vec<u64> = parsed.iter().map(|l| l.number.unwrap()).collect();
+        assert_eq!(numbers, (7..32).collect::<Vec<u64>>());
+        assert!(parsed.iter().zip(&refs).all(|(l, r)| l.text == *r));
+        // Only line 7 (the first), 10, 20 and 30 carry their number.
+        assert_eq!(sparse.lines().filter(|l| !l.starts_with('\t')).count(), 4);
+
+        let with_note = format!("{sparse}\n[lines 7-31 of 90; read on with offset 32]");
+        assert_eq!(Line::parse_all(&with_note).last().unwrap().number, None);
+    }
+
+    #[test]
+    fn a_read_from_before_sparse_numbers_compares_with_a_new_one() {
+        let before = file(60);
+        let mut after = before.clone();
+        after[44] = "    let value_44 = fixed(44);".to_string();
+        let old = shown_all_numbered(&before.iter().map(String::as_str).collect::<Vec<_>>(), 1);
+        let new = shown(&after.iter().map(String::as_str).collect::<Vec<_>>(), 1);
+        let note = change_note("c1", &old, &new).unwrap();
+        assert!(
+            note.ends_with(
+                "@@ -45,1 +45,1 @@\n-    let value_44 = compute_something(44);\n\
+                 +45\t    let value_44 = fixed(44);"
+            ),
+            "{note}"
+        );
     }
 
     #[test]

@@ -677,6 +677,23 @@ Built:
   120,000, the same 66 requests send 2,924,743 → 1,911,555 (**-34.6%**), and
   200 requests in, no summary is due yet (`main` needs one at 66). The
   benches clear no writes, so they are unchanged.
+### T22: line numbers on every tenth line of a read
+Built:
+- **The problem.** `read_file` started every line with its number and a tab.
+  Numbers are a token or two each, so on 60 real files of this repository
+  they made a read **15.3%** dearer than the plain text. Edits match text,
+  not numbers, so the model needs a number only to find its place or to
+  ask for a range with `offset` and `limit`.
+- **The change** (`shown_line` in `tools/file.rs`). The first line of a read
+  and every tenth line keep their number; the others start with the tab
+  alone, so the text still lines up. The tool's description says so. The
+  re-read diff (T12, `context/reread.rs`) counts on from the last number it
+  saw, and still reads results from before this change, so a new read is
+  compared line by line with an old one.
+- **Works with every provider:** it changes what a tool returns.
+- **Measured** with the o200k tokenizer on the same 60 files: numbers now cost
+  **3.6%** over the plain text, down from 15.3%. The description grew by 16
+  tokens, paid once per request and cached.
 ### Not adopted
 - **LLMLingua-style prompt compression.** Its own follow-up work reports poor
   results on code, it needs a second model, and its rewrites break cache
