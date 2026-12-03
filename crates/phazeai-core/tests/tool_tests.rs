@@ -152,9 +152,11 @@ async fn test_read_file_line_numbers() {
         .unwrap();
 
     let content = result["content"].as_str().unwrap();
-    // Each line starts with its number and a tab, without padding.
-    assert!(content.starts_with("1\tline 1\n"));
-    assert!(content.contains("\n5\tline 5"));
+    // The first line starts with its number and a tab, without padding; the
+    // lines up to the next tenth start with a bare tab.
+    assert!(content.starts_with("1\tline 1\n\tline 2\n"));
+    assert!(content.contains("\n\tline 5"));
+    assert!(!content.contains("5\tline 5"));
 }
 
 #[tokio::test]

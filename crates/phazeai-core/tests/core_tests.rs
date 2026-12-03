@@ -447,6 +447,16 @@ fn test_provider_registry_known_models_returns_models_for_claude() {
     assert!(has_opus);
     assert!(has_sonnet);
     assert!(has_haiku);
+
+    // The 4.6 pair stays pickable, priced as Anthropic prices them.
+    for (id, input, output) in [
+        ("claude-sonnet-4-6", 3.0, 15.0),
+        ("claude-opus-4-6", 5.0, 25.0),
+    ] {
+        let m = models.iter().find(|m| m.id == id).expect(id);
+        assert_eq!((m.input_cost_per_m, m.output_cost_per_m), (input, output));
+        assert_eq!(m.context_window, 1_000_000);
+    }
 }
 
 #[test]

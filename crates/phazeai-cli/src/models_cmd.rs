@@ -4,6 +4,10 @@
 //! `phazeai models pull bartowski/Qwen2.5-Coder-14B-Instruct-GGUF` picks the
 //! best quantization this machine's RAM can run, downloads and verifies it,
 //! and makes it the model PhazeAI Local serves.
+//!
+//! `phazeai models setup` does the whole first run: reads this machine (OS,
+//! CPU, RAM, GPU and its memory, disk), installs llama.cpp if needed, and
+//! downloads and selects the built-in model that fits best.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +30,13 @@ pub struct ModelsArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ModelsAction {
+    /// Set PhazeAI Local up for this machine: install llama.cpp if needed,
+    /// then download and select the built-in model that fits best.
+    Setup {
+        /// Don't ask before installing and downloading.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Search Hugging Face for GGUF models, most downloaded first.
     Search {
         /// Words to search for, e.g. "qwen coder".
@@ -67,6 +78,7 @@ pub enum ModelsAction {
 pub async fn run(args: ModelsArgs) -> Result<()> {
     let models_dir = local_ai::models_dir();
     match args.action {
+        ModelsAction::Setup { yes } => setup(yes).await?,
         ModelsAction::Search { query, limit } => {
             let hub = Hub::from_env()?;
             let found = hub::search(&hub, &query.join(" "), limit as usize).await?;
@@ -196,6 +208,107 @@ pub async fn run(args: ModelsArgs) -> Result<()> {
                 local_ai::human_bytes(model.size())
             );
         }
+    }
+    Ok(())
+}
+
+/// `phazeai models setup`: show the plan, ask, then install, download and
+/// select. Ctrl-C stops a download; the same command resumes it.
+async fn setup(yes: bool) -> Result<()> {
+    use phazeai_core::local_ai::{install, setup};
+    let settings = Settings::load();
+    let path = std::env::var_os("PATH");
+    let installed = install::find_server_binary(
+        settings.local_ai.server_path.as_deref(),
+        path.as_deref(),
+        &local_ai::llama_cpp_dir(),
+    )?
+    .is_some();
+    let hw = local_ai::probe_machine(&settings.local_ai);
+    let first = setup::plan(hw, &settings.local_ai, &local_ai::models_dir(), installed)
+        .map_err(anyhow::Error::msg)?;
+    for line in first.lines() {
+        println!("{line}");
+    }
+    if first.is_done() {
+        return Ok(());
+    }
+    if first.download_bytes.is_some() && first.fit.disk_ok == Some(false) {
+        bail!("Free up disk space, then run `phazeai models setup` again.");
+    }
+    if !yes && (first.install_server || first.download_bytes.is_some()) {
+        print!("Go ahead? [Y/n] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if matches!(answer.trim().to_ascii_lowercase().as_str(), "n" | "no") {
+            println!("Nothing changed.");
+            return Ok(());
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let ctrl_c = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            stop.store(true, Ordering::SeqCst);
+        }
+    });
+    let mut shown = u64::MAX;
+    let result = setup::run(&settings.local_ai, cancel, |event| match event {
+        setup::SetupEvent::Installing(None) => {
+            eprintln!("Looking up the latest llama.cpp release…")
+        }
+        setup::SetupEvent::Installing(Some(p)) | setup::SetupEvent::Downloading(_, p) => {
+            let pct = (p.fraction() * 100.0) as u64;
+            if pct != shown {
+                shown = pct;
+                eprint!(
+                    "\r  {pct:>3}%  {} of {}",
+                    local_ai::human_bytes(p.downloaded),
+                    local_ai::human_bytes(p.total)
+                );
+                let _ = std::io::stderr().flush();
+            }
+        }
+        setup::SetupEvent::Installed(what) => {
+            shown = u64::MAX;
+            eprintln!("\nInstalled {what}.");
+        }
+        setup::SetupEvent::Probing => eprintln!("Reading this machine, graphics card included…"),
+        setup::SetupEvent::Picked(model) => {
+            if model.id != first.model.id {
+                eprintln!(
+                    "With the graphics card in view, the best fit is {}.",
+                    model.display_name
+                );
+            }
+            shown = u64::MAX;
+        }
+    })
+    .await;
+    ctrl_c.abort();
+    let done = match result {
+        Ok(done) => done,
+        Err(local_ai::LocalAiError::Cancelled) => {
+            eprintln!();
+            bail!("Stopped. Run `phazeai models setup` again to resume.")
+        }
+        Err(e) => return Err(e.into()),
+    };
+    eprintln!();
+    let mut settings = Settings::load();
+    done.apply_to(&mut settings.local_ai);
+    settings.save()?;
+    println!(
+        "{} is ready ({}). {}",
+        done.model.display_name,
+        local_ai::human_bytes(done.model.size),
+        done.fit.reason
+    );
+    if settings.llm.provider == LlmProvider::BuiltIn {
+        println!("PhazeAI Local now runs it.");
+    } else {
+        println!("Use it with: phazeai --provider builtin");
     }
     Ok(())
 }

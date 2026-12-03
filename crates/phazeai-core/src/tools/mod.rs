@@ -8,7 +8,7 @@ mod diagnostics;
 mod download;
 mod edit;
 mod fetch;
-mod file;
+pub(crate) mod file;
 mod find_path;
 pub mod fold;
 mod glob;
