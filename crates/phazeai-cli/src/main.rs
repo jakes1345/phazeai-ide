@@ -172,7 +172,9 @@ async fn start_local_ai_if_selected(
             eprintln!("PhazeAI Local couldn't start: {e}");
             Ok(Some(StopLocalAi))
         }
-        Err(e) => anyhow::bail!("PhazeAI Local couldn't start: {e}"),
+        Err(e) => anyhow::bail!(
+            "PhazeAI Local couldn't start: {e}\nTo set it up for this machine in one step: phazeai models setup"
+        ),
     }
 }
 

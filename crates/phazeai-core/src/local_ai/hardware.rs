@@ -26,6 +26,13 @@ pub struct HardwareInfo {
     pub os: String,
     /// `std::env::consts::ARCH`: "x86_64", "aarch64", ...
     pub arch: String,
+    /// The OS by name and version, e.g. "Linux 22 Linux Mint" or
+    /// "Windows 11 Pro", when the OS reports it.
+    #[serde(default)]
+    pub os_version: Option<String>,
+    /// The CPU's model name, e.g. "AMD Ryzen 5 3600 6-Core Processor".
+    #[serde(default)]
+    pub cpu: Option<String>,
     /// GPUs the installed `llama-server` can use (empty when none, or before
     /// one is installed). Filled by [`HardwareInfo::with_gpus`].
     #[serde(default)]
@@ -49,10 +56,18 @@ impl HardwareInfo {
     /// Probe the current machine. `models_dir` need not exist yet: free space is
     /// measured on the volume of its nearest existing ancestor.
     pub fn probe(models_dir: &Path) -> Self {
-        use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+        use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+        // The CPU list carries each core's model name; no usage is sampled.
         let sys = System::new_with_specifics(
-            RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
+            RefreshKind::nothing()
+                .with_memory(MemoryRefreshKind::nothing().with_ram())
+                .with_cpu(CpuRefreshKind::nothing()),
         );
+        let cpu = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|b| !b.is_empty());
         Self {
             total_ram: sys.total_memory(),
             available_ram: sys.available_memory(),
@@ -63,6 +78,8 @@ impl HardwareInfo {
             free_disk: free_disk_space(models_dir),
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
+            os_version: System::long_os_version().filter(|v| !v.trim().is_empty()),
+            cpu,
             gpus: Vec::new(),
         }
     }
@@ -81,7 +98,9 @@ impl HardwareInfo {
         self.gpus.iter().max_by_key(|g| g.vram_total)
     }
 
-    /// One line for the UI, e.g. `16.0 GiB RAM (9.2 GiB free) · 8 cores · 120.4 GB free disk · windows/x86_64`.
+    /// One line for the UI, e.g. `16.0 GiB RAM (9.2 GiB free) · AMD Ryzen 5
+    /// 3600, 6 cores / 12 threads · 120.4 GB free disk · Linux 22 Linux Mint
+    /// (linux/x86_64) · GPU: AMD Radeon RX 9060 XT (15.9 GiB)`.
     pub fn summary(&self) -> String {
         let cores = match self.physical_cores {
             Some(p) if p != self.logical_cores => {
@@ -89,6 +108,14 @@ impl HardwareInfo {
             }
             Some(p) => format!("{p} cores"),
             None => format!("{} threads", self.logical_cores),
+        };
+        let cores = match &self.cpu {
+            Some(cpu) => format!("{cpu}, {cores}"),
+            None => cores,
+        };
+        let os = match &self.os_version {
+            Some(v) => format!("{v} ({}/{})", self.os, self.arch),
+            None => format!("{}/{}", self.os, self.arch),
         };
         let disk = self
             .free_disk
@@ -99,11 +126,9 @@ impl HardwareInfo {
             None => String::new(),
         };
         format!(
-            "{} RAM ({} free) · {cores} · {disk} · {}/{}{gpu}",
+            "{} RAM ({} free) · {cores} · {disk} · {os}{gpu}",
             gib(self.total_ram),
             gib(self.available_ram),
-            self.os,
-            self.arch
         )
     }
 }
@@ -305,6 +330,16 @@ mod tests {
             "  Vulkan0: Small (2048 MiB, 2000 MiB free)\n  Vulkan1: Big (16304 MiB, 15800 MiB free)\n",
         );
         assert_eq!(hw.best_gpu().unwrap().description, "Big");
+        hw.cpu = Some("Test CPU".into());
+        hw.os_version = Some("Linux 22 Linux Mint".into());
+        assert!(
+            hw.summary().contains("· Test CPU, ")
+                && hw
+                    .summary()
+                    .contains(&format!("· Linux 22 Linux Mint ({}/{}) ·", hw.os, hw.arch)),
+            "{}",
+            hw.summary()
+        );
         assert!(
             hw.summary().ends_with(" · GPU: Big (15.9 GiB)"),
             "{}",
@@ -353,6 +388,10 @@ mod tests {
         assert!(hw.free_disk.is_some_and(|d| d > 0), "{hw:?}");
         assert_eq!(hw.os, std::env::consts::OS);
         assert!(hw.summary().contains("GiB RAM"));
+        // Every OS sysinfo supports names itself and its CPU.
+        assert!(hw.os_version.is_some(), "{hw:?}");
+        assert!(hw.cpu.is_some(), "{hw:?}");
+        assert!(hw.summary().contains(hw.cpu.as_deref().unwrap()));
     }
 
     /// The free space is the volume's own figure, as `df` reports it, for

@@ -118,13 +118,15 @@ pub struct LaunchSpec {
     pub model_path: PathBuf,
     pub model_id: String,
     pub ctx_size: u32,
+    /// `-t`: CPU threads for generation, when capped.
+    pub threads: Option<u32>,
 }
 
 /// Command-line for `llama-server`: model, loopback host, port, context size,
-/// the model's own chat template (`--jinja`, needed for tool calls) and an
-/// alias so `/v1/models` reports our catalog id.
+/// the model's own chat template (`--jinja`, needed for tool calls), an
+/// alias so `/v1/models` reports our catalog id, and the thread cap if any.
 pub fn build_args(spec: &LaunchSpec, port: u16) -> Vec<OsString> {
-    vec![
+    let mut args: Vec<OsString> = vec![
         "-m".into(),
         spec.model_path.clone().into_os_string(),
         "--host".into(),
@@ -136,7 +138,12 @@ pub fn build_args(spec: &LaunchSpec, port: u16) -> Vec<OsString> {
         "--jinja".into(),
         "--alias".into(),
         spec.model_id.clone().into(),
-    ]
+    ];
+    if let Some(t) = spec.threads.filter(|t| *t > 0) {
+        args.push("-t".into());
+        args.push(t.to_string().into());
+    }
+    args
 }
 
 /// A free TCP port on 127.0.0.1 (bound, read, released).
@@ -371,6 +378,7 @@ pub fn resolve_launch(
         model_path: choice.path,
         model_id: choice.id,
         ctx_size: settings.ctx_size.unwrap_or(choice.ctx_size),
+        threads: settings.threads,
     })
 }
 
@@ -719,6 +727,7 @@ mod tests {
             model_path: PathBuf::from("/models/m.gguf"),
             model_id: "qwen2.5-coder-1.5b-instruct-q4_k_m".into(),
             ctx_size: 8192,
+            threads: None,
         }
     }
 
@@ -744,6 +753,15 @@ mod tests {
                 "qwen2.5-coder-1.5b-instruct-q4_k_m"
             ]
         );
+        let capped = LaunchSpec {
+            threads: Some(5),
+            ..spec("llama-server".into())
+        };
+        let args: Vec<String> = build_args(&capped, 4321)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[args.len() - 2..], ["-t", "5"]);
     }
 
     #[test]
