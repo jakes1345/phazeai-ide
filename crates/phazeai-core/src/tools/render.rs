@@ -122,7 +122,11 @@ fn bash(v: &Value) -> Option<String> {
     Some(out)
 }
 
-/// Hits grouped by file, as `rg --heading` shows them.
+/// Hits grouped by file, as `rg --heading` shows them. Each hit's leading
+/// whitespace is dropped: it is a token or more per line, and the hit is
+/// there to show where a match is, not how deep it is nested. An edit that
+/// copies the text still matches, since edits look for the text anywhere in
+/// the line; `read_file` shows the indentation when it matters.
 fn grep(v: &Value, cwd: Option<&Path>) -> Option<String> {
     let matches = v.get("matches")?.as_array()?;
     let mut out = String::new();
@@ -139,7 +143,7 @@ fn grep(v: &Value, cwd: Option<&Path>) -> Option<String> {
             out.push('\n');
             current = Some(file);
         }
-        let _ = writeln!(out, "{line}: {content}");
+        let _ = writeln!(out, "{line}: {}", content.trim_start());
     }
     if matches.is_empty() {
         out.push_str("No matches.");
@@ -379,7 +383,7 @@ mod tests {
     fn grep_hits_are_grouped_under_their_file_relative_to_the_cwd() {
         let v = json!({"matches": [
             {"file": "/w/src/a.rs", "line": 3, "content": "fn a()"},
-            {"file": "/w/src/a.rs", "line": 9, "content": "a();"},
+            {"file": "/w/src/a.rs", "line": 9, "content": "        a();"},
             {"file": "/elsewhere/b.rs", "line": 1, "content": "a"},
         ], "count": 3, "pattern": "a"});
         assert_eq!(

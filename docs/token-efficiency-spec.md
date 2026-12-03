@@ -694,6 +694,22 @@ Built:
 - **Measured** with the o200k tokenizer on the same 60 files: numbers now cost
   **3.6%** over the plain text, down from 15.3%. The description grew by 16
   tokens, paid once per request and cached.
+
+### T23: grep hits without their indentation
+Built:
+- **The problem.** A `grep` hit showed its line as the file has it, leading
+  spaces and all. The hit is there to show where a match is, not how deep it
+  is nested, and the spaces cost tokens on every line.
+- **The change** (`grep` in `tools/render.rs`). Each hit's leading whitespace
+  is dropped from what the model reads; the tool's raw result is unchanged.
+  An edit that copies the text still matches, since edits look for the text
+  anywhere in the line, and `read_file` still shows the indentation. The
+  tool's description is left alone, so the change costs nothing per request.
+- **Works with every provider:** it changes what a tool returns.
+- **Measured** with the o200k tokenizer on 10 typical searches of this
+  repository (up to 100 hits each, as the tool returns them): 14,058 →
+  13,447 tokens (**-4.3%**), up to -6.5% where hits sit deep in code. The
+  benches grep little, so they move by about 0.1%.
 ### Not adopted
 - **LLMLingua-style prompt compression.** Its own follow-up work reports poor
   results on code, it needs a second model, and its rewrites break cache
@@ -727,6 +743,7 @@ Rerun the bench after each PR and add a row. Real numbers only.
 | T20: passing tests and build steps folded | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches run no tests, so they are unchanged. Real `cargo test` of the core crate: 7,624 → 147 tokens (**-98.1%**), and it no longer hits the output cap; fresh `cargo check`: 3,144 → 45 (**-98.6%**); `go test -v`: 2,435 → 41 (**-98.3%**). |
 | T21: written text cleared from old calls | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches clear no writes, so they are unchanged. A session of real file writes and edits: the same requests send **-37.6%** at a 24,000-token budget (first summary at request 61, not 10) and **-34.6%** at 120,000 (none due by request 200, not 66). |
 | T22: every tenth line numbered | 45,426 | -63.0% | 90.3% | 1,267 of 1,308 | Against `main` before it: **-3.8%** sent, Claude bill 10,025 → **9,646 (-3.8%)**; long-session bill 39,314 → **37,116 (-5.6%)**. Numbers in a read cost 15.3% → 3.6% over the plain text on 60 real files. Tool schemas 957 → 973 tokens. |
+| T23: grep hits without indentation | 45,402 | -63.0% | 90.3% | 1,267 of 1,308 | Against `main` before it (with T22): **-0.05%** sent, Claude bill 9,646 → **9,641**; long-session bill 37,116 → **37,057 (-0.2%)**. Ten real searches of this repository: 14,058 → 13,447 tokens (**-4.3%**). |
 
 ## 6. Proposed separately: a built-in local runtime and Hugging Face models
 
