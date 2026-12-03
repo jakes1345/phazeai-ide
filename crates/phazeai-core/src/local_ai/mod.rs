@@ -8,6 +8,7 @@
 //! - [`hub`] — any GGUF model on Hugging Face, sized to the machine.
 //! - [`gguf`] — reading a model's shape from its GGUF header.
 //! - [`install`] — finding or installing `llama-server`.
+//! - [`setup`] — setting PhazeAI Local up for this machine in one step.
 //! - [`server`] — running `llama-server` and the process-wide server handle the
 //!   `BuiltIn` provider talks to.
 
@@ -18,6 +19,7 @@ pub mod hardware;
 pub mod hub;
 pub mod install;
 pub mod server;
+pub mod setup;
 
 use std::path::PathBuf;
 
@@ -44,6 +46,11 @@ pub struct LocalAiSettings {
     pub ctx_size: Option<u32>,
     /// Start the server when PhazeAI starts, if the built-in provider is selected.
     pub auto_start: bool,
+    /// CPU threads the server may use (`llama-server -t`). Unset: llama.cpp's
+    /// own choice. Setting up for this machine sets it one below the physical
+    /// cores when a model runs partly or wholly on the CPU, so the editor keeps
+    /// a core and the CPU runs cooler.
+    pub threads: Option<u32>,
 }
 
 impl LocalAiSettings {
@@ -66,6 +73,7 @@ impl Default for LocalAiSettings {
             server_path: None,
             ctx_size: None,
             auto_start: true,
+            threads: None,
         }
     }
 }

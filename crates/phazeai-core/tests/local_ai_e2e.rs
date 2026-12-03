@@ -73,6 +73,7 @@ async fn download_run_and_chat_with_the_smallest_model() {
         server_path: Some(server_bin),
         ctx_size: Some(4096),
         auto_start: true,
+        threads: None,
     };
     let spec = resolve_launch(&local, &models_dir, &models_dir.join("no-install"), None).unwrap();
     let url = LOCAL_AI
@@ -247,6 +248,7 @@ async fn reports_gpu_offload_from_a_real_server() {
         model_path: PathBuf::from(std::env::var("PHAZEAI_E2E_GGUF").expect("set PHAZEAI_E2E_GGUF")),
         model_id: "e2e".into(),
         ctx_size: 4096,
+        threads: None,
     };
     let mut server = LlamaServer::spawn(&spec, free_port().unwrap(), None).expect("spawn");
     server
@@ -283,6 +285,7 @@ async fn btw_answers_a_side_question_on_the_local_model() {
         model_path: PathBuf::from(std::env::var("PHAZEAI_E2E_GGUF").expect("set PHAZEAI_E2E_GGUF")),
         model_id: "e2e-btw".into(),
         ctx_size: 8192,
+        threads: None,
     };
     LOCAL_AI.start_spec(spec).await.expect("server starts");
 

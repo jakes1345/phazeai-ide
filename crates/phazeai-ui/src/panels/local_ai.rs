@@ -24,6 +24,7 @@ use phazeai_core::{
         hardware::HardwareInfo,
         hub, human_bytes,
         install::{self, FoundServer},
+        setup::{self, SetupEvent},
         LocalAiSettings, ServerStatus, LOCAL_AI,
     },
     ProviderId, Settings,
@@ -44,6 +45,16 @@ enum Event {
     DownloadDone(&'static str, Result<(), String>),
     InstallProgress(DownloadProgress),
     InstallDone(Result<String, String>),
+    /// One-step setup: installing llama.cpp started (`InstallProgress` follows).
+    SetupInstalling,
+    /// One-step setup: llama.cpp is installed.
+    SetupInstalled(String),
+    /// One-step setup: a step with no progress bar, in words.
+    SetupStep(String),
+    /// One-step setup picked this model; its download progress arrives as `Progress`.
+    SetupPicked(&'static str),
+    /// One-step setup finished: the model's name, or why it stopped.
+    SetupDone(Result<String, String>),
 }
 
 #[derive(Clone)]
@@ -146,7 +157,12 @@ pub fn local_ai_section(state: IdeState) -> impl IntoView {
     let disk_gen = create_rw_signal(0u64);
     let selected = create_rw_signal(initial.model.clone());
     let binary = create_rw_signal(find_binary(&initial));
+    // One-step setup in progress, and its stop flag.
+    let setting_up = create_rw_signal(false);
+    let setup_step = create_rw_signal(String::new());
+    let setup_cancel = Arc::new(AtomicBool::new(false));
 
+    let setup_cancel_for_events = setup_cancel.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Event>(256);
     let events = create_signal_from_channel(rx);
     create_effect(move |_| {
@@ -179,6 +195,54 @@ pub fn local_ai_section(state: IdeState) -> impl IntoView {
                 }
             }
             Event::InstallProgress(p) => installing.set(Some(Some(p))),
+            Event::SetupInstalling => installing.set(Some(None)),
+            Event::SetupInstalled(what) => {
+                installing.set(None);
+                binary.set(find_binary(&Settings::load().local_ai));
+                setup_step.set(format!("Installed {what}."));
+            }
+            Event::SetupStep(text) => setup_step.set(text),
+            Event::SetupPicked(id) => {
+                // The card shows the download's progress and its Cancel.
+                active.set(Some(ActiveDownload {
+                    id,
+                    progress: None,
+                    cancel: setup_cancel_for_events.clone(),
+                }));
+            }
+            Event::SetupDone(result) => {
+                setting_up.set(false);
+                setup_step.set(String::new());
+                active.set(None);
+                installing.set(None);
+                binary.set(find_binary(&Settings::load().local_ai));
+                selected.set(Settings::load().local_ai.model);
+                disk_gen.update(|g| *g += 1);
+                match result {
+                    Ok(name) => {
+                        message_is_error.set(false);
+                        let settings = Settings::load();
+                        if settings.llm.provider == phazeai_core::config::LlmProvider::BuiltIn {
+                            message.set(format!("{name} is set up for this machine. Starting it…"));
+                            LOCAL_AI.start_in_background(settings.local_ai);
+                        } else {
+                            message.set(format!(
+                                "{name} is set up for this machine. Pick PhazeAI Local as the \
+                                 provider to use it."
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        message_is_error.set(e != "cancelled");
+                        message.set(if e == "cancelled" {
+                            "Setup stopped. Click \"Set up for this machine\" to pick up where it left off."
+                                .to_string()
+                        } else {
+                            format!("Setup stopped: {e}")
+                        });
+                    }
+                }
+            }
             Event::InstallDone(result) => {
                 installing.set(None);
                 binary.set(find_binary(&Settings::load().local_ai));
@@ -295,6 +359,112 @@ pub fn local_ai_section(state: IdeState) -> impl IntoView {
         move |e| model_card(e, card_state.clone(), recommended),
     )
     .style(|s| s.flex_col().width_full().gap(space::MD));
+
+    // ── one-step setup ──────────────────────────────────────────────────────
+    // What "Set up for this machine" would do, from the latest probe.
+    let setup_plan = move || {
+        disk_gen.get();
+        selected.get();
+        let installed = binary.with(|b| matches!(b, Ok(Some(_))));
+        hardware.with(|h| {
+            h.clone().map(|h| {
+                setup::plan(
+                    h,
+                    &Settings::load().local_ai,
+                    &local_ai::models_dir(),
+                    installed,
+                )
+            })
+        })
+    };
+    let setup_text = caption(theme, move || {
+        if setting_up.get() {
+            return setup_step.get();
+        }
+        match setup_plan() {
+            // The first line repeats the machine line above.
+            Some(Ok(plan)) => plan
+                .lines()
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(Err(e)) => e,
+            None => String::new(),
+        }
+    });
+    let run_setup = {
+        let tx = tx.clone();
+        let cancel_flag = setup_cancel.clone();
+        move || {
+            setting_up.set(true);
+            setup_step.set("Starting setup…".into());
+            message.set(String::new());
+            cancel_flag.store(false, Ordering::Relaxed);
+            let tx = tx.clone();
+            let cancel = cancel_flag.clone();
+            std::thread::spawn(move || {
+                let settings = Settings::load().local_ai;
+                let events = tx.clone();
+                let result = run_blocking(async {
+                    setup::run(&settings, cancel, move |ev| {
+                        let _ = match ev {
+                            SetupEvent::Installing(None) => events.try_send(Event::SetupInstalling),
+                            SetupEvent::Installing(Some(p)) => {
+                                events.try_send(Event::InstallProgress(p))
+                            }
+                            SetupEvent::Installed(what) => {
+                                events.try_send(Event::SetupInstalled(what))
+                            }
+                            SetupEvent::Probing => events.try_send(Event::SetupStep(
+                                "Reading this machine, graphics card included…".into(),
+                            )),
+                            SetupEvent::Picked(m) => {
+                                let _ = events.try_send(Event::SetupStep(format!(
+                                    "Best fit: {}.",
+                                    m.display_name
+                                )));
+                                events.try_send(Event::SetupPicked(m.id))
+                            }
+                            SetupEvent::Downloading(m, p) => {
+                                events.try_send(Event::Progress(m.id, p))
+                            }
+                        };
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                })
+                .map(|plan| {
+                    save_local_ai(|s| plan.apply_to(s));
+                    plan.model.display_name.to_string()
+                });
+                let _ = tx.send(Event::SetupDone(result));
+            });
+        }
+    };
+    let can_set_up = move || {
+        !setting_up.get()
+            && active.with(|a| a.is_none())
+            && installing.with(|i| i.is_none())
+            && matches!(setup_plan(), Some(Ok(p)) if !p.is_done())
+    };
+    let setup_buttons = stack((
+        shown_button(
+            "Set up for this machine",
+            ButtonVariant::Primary,
+            theme,
+            can_set_up,
+            run_setup,
+        ),
+        shown_button(
+            "Stop setup",
+            ButtonVariant::Ghost,
+            theme,
+            move || setting_up.get(),
+            move || setup_cancel.store(true, Ordering::Relaxed),
+        ),
+    ))
+    .style(|s| s.flex_row().gap(space::SM).margin_bottom(space::SM));
 
     // ── server ──────────────────────────────────────────────────────────────
     let server_line = label(move || format!("Server: {}", status().describe())).style(move |s| {
@@ -476,7 +646,7 @@ pub fn local_ai_section(state: IdeState) -> impl IntoView {
     });
     let config_hint = caption(theme, || {
         format!(
-            "Models: {}. Advanced: [local_ai] server_path, ctx_size and auto_start in config.toml.",
+            "Models: {}. Advanced: [local_ai] server_path, ctx_size, threads and auto_start in config.toml.",
             local_ai::models_dir().display()
         )
     });
@@ -485,6 +655,8 @@ pub fn local_ai_section(state: IdeState) -> impl IntoView {
         header,
         intro,
         hw_line,
+        setup_text,
+        setup_buttons,
         ollama_line,
         cards,
         hub_list,

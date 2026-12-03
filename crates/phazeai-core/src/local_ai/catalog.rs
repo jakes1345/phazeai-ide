@@ -497,6 +497,8 @@ mod tests {
             free_disk: Some(100 * GIB),
             os: "linux".into(),
             arch: "x86_64".into(),
+            os_version: None,
+            cpu: None,
             gpus: Vec::new(),
         }
     }
