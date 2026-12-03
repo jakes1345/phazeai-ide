@@ -726,6 +726,7 @@ Rerun the bench after each PR and add a row. Real numbers only.
 | T19: relative project paths | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | Against `main` before it: **-0.4%** sent, Claude bill 10,084 → **10,025 (-0.6%)**. A `find` of this repository's 336 source files: 7,281 → 4,257 tokens (**-41.5%**). |
 | T20: passing tests and build steps folded | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches run no tests, so they are unchanged. Real `cargo test` of the core crate: 7,624 → 147 tokens (**-98.1%**), and it no longer hits the output cap; fresh `cargo check`: 3,144 → 45 (**-98.6%**); `go test -v`: 2,435 → 41 (**-98.3%**). |
 | T21: written text cleared from old calls | 47,212 | -61.6% | 90.3% | 1,251 of 1,292 | The benches clear no writes, so they are unchanged. A session of real file writes and edits: the same requests send **-37.6%** at a 24,000-token budget (first summary at request 61, not 10) and **-34.6%** at 120,000 (none due by request 200, not 66). |
+| T22: every tenth line numbered | 45,426 | -63.0% | 90.3% | 1,267 of 1,308 | Against `main` before it: **-3.8%** sent, Claude bill 10,025 → **9,646 (-3.8%)**; long-session bill 39,314 → **37,116 (-5.6%)**. Numbers in a read cost 15.3% → 3.6% over the plain text on 60 real files. Tool schemas 957 → 973 tokens. |
 
 ## 6. Proposed separately: a built-in local runtime and Hugging Face models
 
