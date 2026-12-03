@@ -576,6 +576,25 @@ impl ProviderRegistry {
                     input_cost_per_m: 8.0,
                     output_cost_per_m: 40.0,
                 },
+                // The 4.6 pair stays listed while Anthropic keeps them
+                // active (not retired before February 2027), for work that
+                // suits them better than the 5.x models.
+                ModelInfo {
+                    id: "claude-sonnet-4-6".into(),
+                    name: "Claude Sonnet 4.6".into(),
+                    context_window: 1_000_000,
+                    supports_tools: true,
+                    input_cost_per_m: 3.0,
+                    output_cost_per_m: 15.0,
+                },
+                ModelInfo {
+                    id: "claude-opus-4-6".into(),
+                    name: "Claude Opus 4.6".into(),
+                    context_window: 1_000_000,
+                    supports_tools: true,
+                    input_cost_per_m: 5.0,
+                    output_cost_per_m: 25.0,
+                },
             ],
             ProviderId::OpenAI => vec![
                 ModelInfo {
