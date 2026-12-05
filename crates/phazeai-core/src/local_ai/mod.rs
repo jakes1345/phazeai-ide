@@ -26,7 +26,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub use catalog::{
-    recommend, recommend_ollama, CatalogEntry, Fit, FitReport, OllamaModel, CATALOG, OLLAMA_MODELS,
+    recommend, recommend_ollama, CatalogEntry, Fit, FitReport, ModelPart, OllamaModel, CATALOG,
+    OLLAMA_MODELS,
 };
 pub use download::{download_model, DownloadProgress};
 pub use hardware::HardwareInfo;

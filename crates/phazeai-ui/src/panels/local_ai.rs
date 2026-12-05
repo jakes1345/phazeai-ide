@@ -1179,7 +1179,7 @@ fn model_card(
         let fit = report().map(|r| r.fit.label()).unwrap_or("Checking fit…");
         format!(
             "{} download · {} · {}k context · {fit}",
-            human_bytes(entry.size),
+            human_bytes(entry.download_size()),
             entry.license,
             entry.ctx_size / 1024
         )
@@ -1212,7 +1212,7 @@ fn model_card(
         if r.disk_ok == Some(false) && !downloaded() {
             s.push_str(&format!(
                 " Not enough free disk space for the {} download.",
-                human_bytes(entry.size)
+                human_bytes(entry.download_size())
             ));
         }
         s
@@ -1253,7 +1253,7 @@ fn model_card(
                 Some(n) if !downloaded() => format!(
                     "Paused at {} of {} — Download resumes it.",
                     human_bytes(n),
-                    human_bytes(entry.size)
+                    human_bytes(entry.download_size())
                 ),
                 _ => String::new(),
             },

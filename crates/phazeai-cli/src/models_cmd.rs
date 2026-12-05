@@ -302,7 +302,7 @@ async fn setup(yes: bool) -> Result<()> {
     println!(
         "{} is ready ({}). {}",
         done.model.display_name,
-        local_ai::human_bytes(done.model.size),
+        local_ai::human_bytes(done.model.download_size()),
         done.fit.reason
     );
     if settings.llm.provider == LlmProvider::BuiltIn {
@@ -464,7 +464,7 @@ pub fn list_text(settings: &Settings, models_dir: &std::path::Path) -> String {
             "{} {:<52} {:>10}  {}\n",
             mark(e.id),
             e.id,
-            local_ai::human_bytes(e.size),
+            local_ai::human_bytes(e.download_size()),
             e.display_name
         ));
     }

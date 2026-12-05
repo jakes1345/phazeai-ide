@@ -17,7 +17,7 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use super::catalog::{disk_margin, CatalogEntry};
+use super::catalog::{disk_margin, CatalogEntry, ModelPart};
 use super::LocalAiError;
 
 /// Reported while a download runs (and once more when it finishes).
@@ -47,40 +47,73 @@ pub fn part_path(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
-/// Final path of a catalog model inside `models_dir`.
+/// Final path of a catalog model inside `models_dir`: its first (or only)
+/// file, the one llama.cpp is pointed at.
 pub fn model_path(entry: &CatalogEntry, models_dir: &Path) -> PathBuf {
     models_dir.join(entry.file)
 }
 
-/// A model counts as downloaded when its final file exists with the exact size.
-/// (The file only reaches that path after its SHA-256 matched.)
-pub fn is_downloaded(entry: &CatalogEntry, models_dir: &Path) -> bool {
-    std::fs::metadata(model_path(entry, models_dir))
-        .map(|m| m.len() == entry.size)
+/// Every file of `entry` with its final path inside `models_dir`.
+fn part_paths(entry: &CatalogEntry, models_dir: &Path) -> Vec<(ModelPart, PathBuf)> {
+    entry
+        .parts()
+        .map(|p| (p, models_dir.join(p.file)))
+        .collect()
+}
+
+/// Whether `path` holds a finished file of exactly `size` bytes.
+fn is_complete(path: &Path, size: u64) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() == size)
         .unwrap_or(false)
 }
 
-/// Bytes of an unfinished download of `entry`, if one exists.
-pub fn partial_bytes(entry: &CatalogEntry, models_dir: &Path) -> Option<u64> {
-    std::fs::metadata(part_path(&model_path(entry, models_dir)))
-        .ok()
-        .map(|m| m.len())
+/// A model counts as downloaded when every one of its files exists with the
+/// exact size. (A file only reaches its final path after its SHA-256 matched.)
+pub fn is_downloaded(entry: &CatalogEntry, models_dir: &Path) -> bool {
+    part_paths(entry, models_dir)
+        .iter()
+        .all(|(p, path)| is_complete(path, p.size))
 }
 
-/// Remove a downloaded model and any partial download of it.
+/// Bytes on disk of an unfinished download of `entry`: its finished files
+/// plus any partial one. `None` when nothing has been fetched yet or the model
+/// is complete.
+pub fn partial_bytes(entry: &CatalogEntry, models_dir: &Path) -> Option<u64> {
+    if is_downloaded(entry, models_dir) {
+        return None;
+    }
+    let mut have = 0;
+    let mut started = false;
+    for (p, path) in part_paths(entry, models_dir) {
+        if is_complete(&path, p.size) {
+            have += p.size;
+            started = true;
+        } else if let Ok(m) = std::fs::metadata(part_path(&path)) {
+            have += m.len().min(p.size);
+            started = true;
+        }
+    }
+    started.then_some(have)
+}
+
+/// Remove a downloaded model and any partial download of it, all its files.
 pub fn delete_model(entry: &CatalogEntry, models_dir: &Path) -> std::io::Result<()> {
-    let dest = model_path(entry, models_dir);
-    for p in [part_path(&dest), dest] {
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+    for (_, dest) in part_paths(entry, models_dir) {
+        for p in [part_path(&dest), dest] {
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
 }
 
-/// Download a catalog model into `models_dir`, verifying size and SHA-256.
+/// Download a catalog model into `models_dir`, verifying every file's size
+/// and SHA-256. Progress covers the whole model; the path returned is the
+/// first file's.
 pub async fn download_model(
     entry: &CatalogEntry,
     models_dir: &Path,
@@ -88,16 +121,61 @@ pub async fn download_model(
     on_progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, LocalAiError> {
     let client = http_client()?;
-    download_verified(
+    download_parts(
         &client,
-        &entry.url(),
-        &model_path(entry, models_dir),
-        entry.size,
-        entry.sha256,
+        entry,
+        |file| entry.part_url(file),
+        models_dir,
         cancel,
         on_progress,
     )
     .await
+}
+
+/// [`download_model`] with the URL of each file given by `url_for`.
+async fn download_parts(
+    client: &reqwest::Client,
+    entry: &CatalogEntry,
+    url_for: impl Fn(&str) -> String,
+    models_dir: &Path,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, LocalAiError> {
+    let total = entry.download_size();
+    let parts = part_paths(entry, models_dir);
+    // One check for the whole model, so a split download can't stop at its
+    // last file for want of room.
+    if !parts.is_empty() {
+        tokio::fs::create_dir_all(models_dir).await?;
+        let have = partial_bytes(entry, models_dir).unwrap_or(0);
+        check_disk(
+            total.saturating_sub(have),
+            total,
+            super::hardware::free_disk_space(models_dir),
+        )?;
+    }
+    let mut done_before = 0u64;
+    for (part, dest) in &parts {
+        let offset = done_before;
+        download_verified(
+            client,
+            &url_for(part.file),
+            dest,
+            part.size,
+            part.sha256,
+            cancel.clone(),
+            |p| {
+                on_progress(DownloadProgress {
+                    downloaded: offset + p.downloaded,
+                    total,
+                    ..p
+                })
+            },
+        )
+        .await?;
+        done_before += part.size;
+    }
+    Ok(model_path(entry, models_dir))
 }
 
 /// HTTP client for large downloads. Proxies from `HTTPS_PROXY` / `HTTP_PROXY`
@@ -756,5 +834,135 @@ mod tests {
         delete_model(e, dir.path()).unwrap();
         assert!(!dest.exists() && !part_path(&dest).exists());
         delete_model(e, dir.path()).unwrap();
+    }
+
+    /// A catalog entry split into two files, for the tests below.
+    fn split_entry(a: &[u8], b: &[u8]) -> CatalogEntry {
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let more: &'static [ModelPart] = Box::leak(Box::new([ModelPart {
+            file: "split-00002-of-00002.gguf",
+            size: b.len() as u64,
+            sha256: leak(sha(b)),
+        }]));
+        CatalogEntry {
+            id: "split-test",
+            display_name: "Split test",
+            good_at: "",
+            repo: "test/split",
+            revision: "0000000000000000000000000000000000000000",
+            file: "split-00001-of-00002.gguf",
+            size: a.len() as u64,
+            sha256: leak(sha(a)),
+            more_parts: more,
+            license: "MIT",
+            min_ram: 0,
+            ctx_size: 4096,
+            kv_bytes_per_token: 0,
+            disk_only: 0,
+            runtime_note: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn split_model_downloads_every_file_with_one_progress_bar() {
+        let (a, b) = (body(300_000), body(700_000));
+        let e = split_entry(&a, &b);
+        let (sa, sb) = (
+            serve(a.clone(), Mode::Normal).await,
+            serve(b.clone(), Mode::Normal).await,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut reports = Vec::new();
+        let out = download_parts(
+            &http_client().unwrap(),
+            &e,
+            |f| {
+                if f == e.file {
+                    sa.url.clone()
+                } else {
+                    sb.url.clone()
+                }
+            },
+            dir.path(),
+            no_cancel(),
+            |p| reports.push(p),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            dir.path().join(e.file),
+            "llama.cpp gets the first file"
+        );
+        assert_eq!(std::fs::read(dir.path().join(e.file)).unwrap(), a);
+        assert_eq!(
+            std::fs::read(dir.path().join(e.more_parts[0].file)).unwrap(),
+            b
+        );
+        assert!(is_downloaded(&e, dir.path()));
+        assert_eq!(partial_bytes(&e, dir.path()), None);
+        // One bar over both files: totals are the whole model and never go back.
+        assert!(reports.iter().all(|p| p.total == 1_000_000));
+        assert!(reports
+            .windows(2)
+            .all(|w| w[0].downloaded <= w[1].downloaded));
+        assert_eq!(reports.last().unwrap().downloaded, 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn split_model_resumes_after_its_first_file() {
+        let (a, b) = (body(300_000), body(700_000));
+        let e = split_entry(&a, &b);
+        let dir = tempfile::tempdir().unwrap();
+        // First file finished, second cut off at 100,000 bytes.
+        std::fs::write(dir.path().join(e.file), &a).unwrap();
+        let second = dir.path().join(e.more_parts[0].file);
+        std::fs::write(part_path(&second), &b[..100_000]).unwrap();
+        assert!(!is_downloaded(&e, dir.path()));
+        assert_eq!(partial_bytes(&e, dir.path()), Some(400_000));
+
+        let (sa, sb) = (
+            serve(a.clone(), Mode::Normal).await,
+            serve(b.clone(), Mode::Normal).await,
+        );
+        download_parts(
+            &http_client().unwrap(),
+            &e,
+            |f| {
+                if f == e.file {
+                    sa.url.clone()
+                } else {
+                    sb.url.clone()
+                }
+            },
+            dir.path(),
+            no_cancel(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&second).unwrap(), b);
+        // The finished first file was re-checked on disk, not fetched again.
+        assert!(sa.ranges.lock().unwrap().is_empty());
+        assert_eq!(
+            sb.ranges.lock().unwrap().as_slice(),
+            &[Some("bytes=100000-".to_string())]
+        );
+    }
+
+    #[test]
+    fn split_model_with_one_file_missing_is_not_downloaded_and_deletes_whole() {
+        let (a, b) = (body(10), body(20));
+        let e = split_entry(&a, &b);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(e.file), &a).unwrap();
+        assert!(!is_downloaded(&e, dir.path()));
+        assert_eq!(partial_bytes(&e, dir.path()), Some(10));
+        std::fs::write(dir.path().join(e.more_parts[0].file), &b).unwrap();
+        assert!(is_downloaded(&e, dir.path()));
+        delete_model(&e, dir.path()).unwrap();
+        assert!(!dir.path().join(e.file).exists());
+        assert!(!dir.path().join(e.more_parts[0].file).exists());
+        assert_eq!(partial_bytes(&e, dir.path()), None);
     }
 }
