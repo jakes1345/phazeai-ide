@@ -82,7 +82,7 @@ pub fn plan(
         None
     } else {
         let have = download::partial_bytes(model, models_dir).unwrap_or(0);
-        Some(model.size.saturating_sub(have))
+        Some(model.download_size().saturating_sub(have))
     };
     Ok(SetupPlan {
         already_selected: settings.model.as_deref() == Some(model.id),
@@ -128,7 +128,10 @@ impl SetupPlan {
             if self.fit.disk_ok == Some(false) {
                 out.push(format!(
                     "Not enough free disk for it: free up {} first ({} free now).",
-                    human_bytes(self.model.size + catalog::disk_margin(self.model.size)),
+                    human_bytes(
+                        self.model.download_size()
+                            + catalog::disk_margin(self.model.download_size())
+                    ),
                     self.hardware.free_disk.map(human_bytes).unwrap_or_default()
                 ));
             }
@@ -200,7 +203,7 @@ pub async fn run(
     on_event(SetupEvent::Picked(plan.model));
     if plan.fit.disk_ok == Some(false) {
         return Err(LocalAiError::InsufficientDisk {
-            needed: plan.model.size + catalog::disk_margin(plan.model.size),
+            needed: plan.model.download_size() + catalog::disk_margin(plan.model.download_size()),
             available: plan.hardware.free_disk.unwrap_or(0),
         });
     }
@@ -262,7 +265,7 @@ mod tests {
         assert_eq!(p.model.id, "gpt-oss-20b-mxfp4");
         assert_eq!(p.fit.placement, Placement::Gpu);
         assert_eq!(p.threads, None);
-        assert_eq!(p.download_bytes, Some(p.model.size));
+        assert_eq!(p.download_bytes, Some(p.model.download_size()));
         assert!(!p.install_server && !p.already_selected && !p.is_done());
         let text = p.lines().join("\n");
         assert!(text.contains("AMD Ryzen 5 3600"), "{text}");
@@ -302,9 +305,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hw = machine(16, None);
         let first = plan(hw.clone(), &LocalAiSettings::default(), dir.path(), true).unwrap();
-        // Put the file on disk (a sparse file of the exact size counts).
-        let f = std::fs::File::create(download::model_path(first.model, dir.path())).unwrap();
-        f.set_len(first.model.size).unwrap();
+        // Put the files on disk (sparse files of the exact sizes count).
+        for part in first.model.parts() {
+            let f = std::fs::File::create(dir.path().join(part.file)).unwrap();
+            f.set_len(part.size).unwrap();
+        }
 
         let mut settings = LocalAiSettings::default();
         first.apply_to(&mut settings);
@@ -330,7 +335,7 @@ mod tests {
             .set_len(1_000_000)
             .unwrap();
         let p = plan(hw, &settings, dir.path(), true).unwrap();
-        assert_eq!(p.download_bytes, Some(p.model.size - 1_000_000));
+        assert_eq!(p.download_bytes, Some(p.model.download_size() - 1_000_000));
         assert_eq!(p.ctx_size, 8_192);
     }
 

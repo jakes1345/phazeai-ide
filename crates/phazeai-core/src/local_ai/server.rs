@@ -772,9 +772,11 @@ mod tests {
     }
 
     fn fake_download(entry: &CatalogEntry, dir: &Path) {
-        // A sparse file of the exact size counts as downloaded.
-        let f = std::fs::File::create(model_path(entry, dir)).unwrap();
-        f.set_len(entry.size).unwrap();
+        // Sparse files of the exact sizes count as downloaded.
+        for part in entry.parts() {
+            let f = std::fs::File::create(dir.join(part.file)).unwrap();
+            f.set_len(part.size).unwrap();
+        }
     }
 
     #[test]

@@ -56,12 +56,18 @@ pub struct CatalogEntry {
     pub repo: &'static str,
     /// Commit the size and hash were taken from; the download URL pins it.
     pub revision: &'static str,
-    /// GGUF file name inside the repo.
+    /// GGUF file name inside the repo. For a model split into several files
+    /// this is the first one, which llama.cpp is pointed at; it finds the rest
+    /// beside it.
     pub file: &'static str,
-    /// Exact file size in bytes.
+    /// Exact size in bytes of `file` alone ([`Self::download_size`] is the
+    /// whole model).
     pub size: u64,
-    /// Lower-case hex SHA-256 of the file.
+    /// Lower-case hex SHA-256 of `file`.
     pub sha256: &'static str,
+    /// The other files of a model split into several, in order; empty for a
+    /// model that is one file.
+    pub more_parts: &'static [ModelPart],
     /// SPDX license id from the model card.
     pub license: &'static str,
     /// Installed RAM at which this model is recommended (its tier).
@@ -72,21 +78,59 @@ pub struct CatalogEntry {
     /// `2 (K,V) × attention layers × kv_heads × head_dim × 2 bytes`, from the
     /// model's config.json (hybrid models: only the full-attention layers).
     pub kv_bytes_per_token: u64,
+    /// Bytes of the weights llama.cpp leaves on disk and reads as needed
+    /// instead of holding in memory (a lazy-loaded embedding table); 0 for
+    /// most models. They count toward the download, not the memory bill.
+    pub disk_only: u64,
     /// Runtime requirement worth telling the user about, if any.
     pub runtime_note: Option<&'static str>,
 }
 
+/// One more file of a model split into several. Pinned like the entry's own
+/// file: exact size and SHA-256 from the Hugging Face API at the entry's
+/// revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ModelPart {
+    pub file: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+}
+
 impl CatalogEntry {
+    /// Download URL of the first (or only) file.
     pub fn url(&self) -> String {
+        self.part_url(self.file)
+    }
+
+    /// Download URL of one of this model's files, pinned to its revision.
+    pub fn part_url(&self, file: &str) -> String {
         format!(
             "https://huggingface.co/{}/resolve/{}/{}",
-            self.repo, self.revision, self.file
+            self.repo, self.revision, file
         )
     }
 
-    /// Estimated resident memory while serving with `ctx` tokens of context.
+    /// Every file of the model, the one llama.cpp is pointed at first.
+    pub fn parts(&self) -> impl Iterator<Item = ModelPart> + '_ {
+        std::iter::once(ModelPart {
+            file: self.file,
+            size: self.size,
+            sha256: self.sha256,
+        })
+        .chain(self.more_parts.iter().copied())
+    }
+
+    /// Bytes to download: all of the model's files.
+    pub fn download_size(&self) -> u64 {
+        self.size + self.more_parts.iter().map(|p| p.size).sum::<u64>()
+    }
+
+    /// Estimated resident memory while serving with `ctx` tokens of context:
+    /// the weights llama.cpp keeps in memory, the KV cache and scratch space.
     pub fn runtime_bytes(&self, ctx: u32) -> u64 {
-        self.size + self.kv_bytes_per_token * ctx as u64 + COMPUTE_OVERHEAD
+        self.download_size().saturating_sub(self.disk_only)
+            + self.kv_bytes_per_token * ctx as u64
+            + COMPUTE_OVERHEAD
     }
 }
 
@@ -104,11 +148,13 @@ pub static CATALOG: &[CatalogEntry] = &[
         file: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
         size: 1_117_320_768,
         sha256: "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046",
+        more_parts: &[],
         license: "Apache-2.0",
         min_ram: 6 * GIB,
         ctx_size: 16_384,
         // 28 layers × 2 KV heads × 128 head_dim
         kv_bytes_per_token: 2 * 28 * 2 * 128 * 2,
+        disk_only: 0,
         runtime_note: None,
     },
     CatalogEntry {
@@ -122,12 +168,14 @@ pub static CATALOG: &[CatalogEntry] = &[
         file: "Qwen3.5-4B-Q4_K_M.gguf",
         size: 2_707_513_696,
         sha256: "25082a7dd3776cc3c741c6347d3bd04523f05796607b3fbc32fa3a25dfa1418c",
+        more_parts: &[],
         license: "Apache-2.0",
         min_ram: 8 * GIB,
         ctx_size: 16_384,
         // Hybrid like the 9B: 8 of 32 layers use full attention (4 KV heads ×
         // 256 head_dim, from Qwen/Qwen3.5-4B config.json).
         kv_bytes_per_token: 2 * 8 * 4 * 256 * 2,
+        disk_only: 0,
         runtime_note: Some(QWEN35_NOTE),
     },
     CatalogEntry {
@@ -140,11 +188,13 @@ pub static CATALOG: &[CatalogEntry] = &[
         file: "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
         size: 4_683_073_536,
         sha256: "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
+        more_parts: &[],
         license: "Apache-2.0",
         min_ram: 14 * GIB,
         ctx_size: 16_384,
         // 28 layers × 4 KV heads × 128 head_dim
         kv_bytes_per_token: 2 * 28 * 4 * 128 * 2,
+        disk_only: 0,
         runtime_note: None,
     },
     CatalogEntry {
@@ -158,6 +208,7 @@ pub static CATALOG: &[CatalogEntry] = &[
         file: "Qwen3.5-9B-Q4_K_M.gguf",
         size: 5_627_044_256,
         sha256: "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13",
+        more_parts: &[],
         license: "Apache-2.0",
         min_ram: 14 * GIB,
         ctx_size: 16_384,
@@ -165,6 +216,7 @@ pub static CATALOG: &[CatalogEntry] = &[
         // the 24 linear-attention layers keep a fixed ~2 MiB state each, inside
         // COMPUTE_OVERHEAD.
         kv_bytes_per_token: 2 * 8 * 4 * 256 * 2,
+        disk_only: 0,
         runtime_note: Some(QWEN35_NOTE),
     },
     CatalogEntry {
@@ -178,6 +230,7 @@ pub static CATALOG: &[CatalogEntry] = &[
         file: "gpt-oss-20b-MXFP4.gguf",
         size: 12_109_566_624,
         sha256: "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901",
+        more_parts: &[],
         license: "Apache-2.0",
         min_ram: 22 * GIB,
         ctx_size: 16_384,
@@ -185,6 +238,7 @@ pub static CATALOG: &[CatalogEntry] = &[
         // sliding-window layers that llama.cpp caches far less of; counting all
         // 24 keeps the estimate on the safe side.
         kv_bytes_per_token: 2 * 24 * 8 * 64 * 2,
+        disk_only: 0,
         runtime_note: Some(
             "Uses the harmony chat template (llama-server --jinja, which PhazeAI passes) \
              and needs a llama.cpp release from August 2025 or later.",
@@ -201,11 +255,13 @@ pub static CATALOG: &[CatalogEntry] = &[
         file: "Qwen3.5-35B-A3B-Q4_K_M.gguf",
         size: 21_169_116_992,
         sha256: "f25d609171b8f80950a60f38696597f74025de4070682d2fb1eeffe306ca7d5d",
+        more_parts: &[],
         license: "Apache-2.0",
         min_ram: 28 * GIB,
         ctx_size: 16_384,
         // Hybrid: 10 of 40 layers use full attention (2 KV heads × 256 head_dim).
         kv_bytes_per_token: 2 * 10 * 2 * 256 * 2,
+        disk_only: 0,
         runtime_note: Some(QWEN35_NOTE),
     },
 ];
@@ -270,7 +326,12 @@ pub struct FitReport {
 /// ≥ the entry's tier (`min_ram` ≥ need + 4 GiB for OS + IDE) **and** the RAM
 /// available right now ≥ need; otherwise *Tight*.
 pub fn fit(entry: &CatalogEntry, hw: &HardwareInfo, ctx: u32) -> FitReport {
-    fit_need(entry.size, entry.runtime_bytes(ctx), entry.min_ram, hw)
+    fit_need(
+        entry.download_size(),
+        entry.runtime_bytes(ctx),
+        entry.min_ram,
+        hw,
+    )
 }
 
 /// Fit verdict for a model file of `size` bytes that needs `need` bytes of
@@ -588,19 +649,23 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for e in CATALOG {
             assert!(ids.insert(e.id), "duplicate id {}", e.id);
-            assert_eq!(e.sha256.len(), 64, "{}", e.id);
-            assert!(e
-                .sha256
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            for part in e.parts() {
+                assert_eq!(part.sha256.len(), 64, "{}: {}", e.id, part.file);
+                assert!(part
+                    .sha256
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+                assert!(part.file.ends_with(".gguf"), "{}", part.file);
+                assert!(part.size > 0, "{}", part.file);
+            }
+            assert!(e.disk_only < e.download_size(), "{}", e.id);
             assert_eq!(
                 e.revision.len(),
                 40,
                 "{}: revision must be a full commit",
                 e.id
             );
-            assert!(e.size > 100_000_000, "{}", e.id);
-            assert!(e.file.ends_with(".gguf"));
+            assert!(e.download_size() > 100_000_000, "{}", e.id);
             assert!(matches!(e.license, "Apache-2.0" | "MIT"), "{}", e.license);
             assert!(e.ctx_size >= 4096);
             assert!(e.url().starts_with("https://huggingface.co/") && e.url().contains(e.revision));
@@ -614,10 +679,57 @@ mod tests {
     }
 
     #[test]
+    fn split_files_add_up_and_disk_only_bytes_stay_off_the_memory_bill() {
+        static MORE: [ModelPart; 2] = [
+            ModelPart {
+                file: "m-00002-of-00003.gguf",
+                size: 20 * GIB,
+                sha256: "b",
+            },
+            ModelPart {
+                file: "m-00003-of-00003.gguf",
+                size: 5 * GIB,
+                sha256: "c",
+            },
+        ];
+        let one = CATALOG[0].clone();
+        let split = CatalogEntry {
+            file: "m-00001-of-00003.gguf",
+            size: GIB,
+            more_parts: &MORE,
+            disk_only: 10 * GIB,
+            kv_bytes_per_token: 1024,
+            ..one
+        };
+        assert_eq!(split.download_size(), 26 * GIB);
+        assert_eq!(
+            split.parts().map(|p| p.file).collect::<Vec<_>>(),
+            [
+                "m-00001-of-00003.gguf",
+                "m-00002-of-00003.gguf",
+                "m-00003-of-00003.gguf"
+            ]
+        );
+        assert_eq!(
+            split.runtime_bytes(1000),
+            16 * GIB + 1024 * 1000 + COMPUTE_OVERHEAD
+        );
+        assert!(split
+            .part_url(MORE[1].file)
+            .ends_with("/m-00003-of-00003.gguf"));
+        // The disk check still wants room for every file.
+        let mut h = hw(64.0, 60.0);
+        h.free_disk = Some(20 * GIB);
+        assert_eq!(fit(&split, &h, 1000).disk_ok, Some(false));
+        h.free_disk = Some(27 * GIB);
+        assert_eq!(fit(&split, &h, 1000).disk_ok, Some(true));
+    }
+
+    #[test]
     fn catalog_is_sorted_smallest_first() {
         assert!(CATALOG
             .windows(2)
-            .all(|w| w[0].size < w[1].size && w[0].min_ram <= w[1].min_ram));
+            .all(|w| w[0].download_size() < w[1].download_size() && w[0].min_ram <= w[1].min_ram));
     }
 
     #[test]
