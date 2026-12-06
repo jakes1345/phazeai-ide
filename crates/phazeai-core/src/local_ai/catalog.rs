@@ -264,7 +264,50 @@ pub static CATALOG: &[CatalogEntry] = &[
         disk_only: 0,
         runtime_note: Some(QWEN35_NOTE),
     },
+    CatalogEntry {
+        id: "qwen4-35b-a3b-q4_k_m",
+        display_name: "Qwen4 35B-A3B",
+        good_at: "General model with coding, Qwen 4 (December 2026). 35B parameters, \
+                  mixture-of-experts with about 3B active per token, so it generates at \
+                  small-model speed. Its 11.5 GB n-gram table stays on disk, so it needs \
+                  about 21 GB of memory: whole on a 24 GB graphics card or on a 32 GB \
+                  machine. Thinks before answering.",
+        repo: "ggml-org/Qwen4-35B-A3B-GGUF",
+        revision: "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e",
+        // Split in three; llama.cpp is pointed at the first and loads the rest.
+        file: "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        size: 10_948_032,
+        sha256: "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+        more_parts: &[
+            ModelPart {
+                file: "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+                size: 27_989_660_224,
+                sha256: "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+            },
+            ModelPart {
+                file: "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+                size: 4_897_230_240,
+                sha256: "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7",
+            },
+        ],
+        license: "Apache-2.0",
+        min_ram: 28 * GIB,
+        ctx_size: 16_384,
+        // 10 of 40 layers use Qwen Sparse Attention (2 KV heads × 256
+        // head_dim) plus an indexer key (1 head × 128); the other 30 are
+        // Gated DeltaNet with a fixed-size state, which COMPUTE_OVERHEAD covers.
+        kv_bytes_per_token: 2 * 10 * 2 * 256 * 2 + 10 * 128 * 2,
+        // The 20B n-gram table (10M n-grams × 2048) at IQ4_NL, 18 bytes per 32
+        // weights. llama.cpp's default `--lazy-mode auto` reads it from disk on
+        // demand instead of loading it (ggml-org's model notes).
+        disk_only: 10_000_000 * 2048 / 32 * 18,
+        runtime_note: Some(QWEN4_NOTE),
+    },
 ];
+
+const QWEN4_NOTE: &str = "Needs a llama.cpp release with Qwen 4 support (December 2026 \
+     or later); older builds fail to load it. PhazeAI's own install fetches the latest \
+     release. Downloads as three files, 32.9 GB in all.";
 
 const QWEN35_NOTE: &str = "Needs a recent llama.cpp with Qwen3.5 support (2026); older \
      packaged llama-server builds fail to load it. PhazeAI's own install fetches the \
@@ -496,7 +539,8 @@ impl OllamaModel {
 /// (`context_budget::context_window` for Ollama).
 pub const OLLAMA_CTX: u32 = 8_192;
 
-/// Qwen3.5 tags in Ollama's library, smallest first.
+/// Tags in Ollama's library, smallest first: Qwen3.5, then Qwen 4 for
+/// 48 GB cards and 40 GB+ machines.
 pub const OLLAMA_MODELS: &[OllamaModel] = &[
     OllamaModel {
         // Q8_0 weights (2.0 GB) + projector (671 MB). 6 of 24 layers are full
@@ -522,9 +566,19 @@ pub const OLLAMA_MODELS: &[OllamaModel] = &[
         kv_bytes_per_token: 2 * 8 * 4 * 256 * 2,
         min_ram: 14 * GIB,
     },
+    OllamaModel {
+        // Qwen 4 35B-A3B (ollama.com/library/qwen4, read 2026-12-06: "36GB -
+        // 37GB", Apache 2.0); the larger figure is used. Unlike the built-in
+        // entry, its 11.5 GB n-gram table is counted as memory: nothing says
+        // Ollama leaves it on disk. Same attention layout as that entry.
+        tag: "qwen4:35b-a3b",
+        size: 37_000_000_000,
+        kv_bytes_per_token: 2 * 10 * 2 * 256 * 2 + 10 * 128 * 2,
+        min_ram: 40 * GIB,
+    },
 ];
 
-/// The Qwen3.5 tag to `ollama pull` on `hw`, by the same rule as
+/// The tag to `ollama pull` on `hw`, by the same rule as
 /// [`recommend`]: with a GPU, the strongest tag that fits its video memory
 /// whole (an 8 GB card gets the 9B, a 6 GB card the 4B); when none does, the
 /// smallest, which Ollama keeps mostly on the card. Without a GPU, the
@@ -761,6 +815,7 @@ mod tests {
             ("qwen3.5-9b-q4_k_m", 5_627_044_256, "cd76ec20"),
             ("gpt-oss-20b-mxfp4", 12_109_566_624, "27cd6c43"),
             ("qwen3.5-35b-a3b-q4_k_m", 21_169_116_992, "f25d6091"),
+            ("qwen4-35b-a3b-q4_k_m", 10_948_032, "3541f3a4"),
         ];
         assert_eq!(CATALOG.len(), expect.len());
         for (id, size, sha_prefix) in expect {
@@ -774,9 +829,19 @@ mod tests {
             "qwen3.5-9b-q4_k_m",
             "gpt-oss-20b-mxfp4",
             "qwen3.5-35b-a3b-q4_k_m",
+            "qwen4-35b-a3b-q4_k_m",
         ] {
             assert!(find(id).unwrap().runtime_note.is_some(), "{id}");
         }
+        // Qwen 4 comes as three files, pinned like the first.
+        let q4 = find("qwen4-35b-a3b-q4_k_m").unwrap();
+        assert_eq!(q4.download_size(), 32_897_838_496);
+        assert_eq!(q4.more_parts.len(), 2);
+        assert!(q4.more_parts[0].sha256.starts_with("5adee87d"));
+        assert!(q4.more_parts[1].sha256.starts_with("70d8ede7"));
+        assert!(q4
+            .parts()
+            .all(|p| p.file.starts_with("Qwen4-35B-A3B-Q4_K_M-")));
     }
 
     #[test]
@@ -796,9 +861,9 @@ mod tests {
         assert_eq!(id(&hw(15.6, 1.0)), Some("qwen3.5-9b-q4_k_m"));
         // 24 GB (~23.4 GiB reported).
         assert_eq!(id(&hw(23.4, 15.0)), Some("gpt-oss-20b-mxfp4"));
-        // 32 GB and up.
-        assert_eq!(id(&hw(31.8, 20.0)), Some("qwen3.5-35b-a3b-q4_k_m"));
-        assert_eq!(id(&hw(128.0, 100.0)), Some("qwen3.5-35b-a3b-q4_k_m"));
+        // 32 GB and up: Qwen 4, whose n-gram table stays on disk.
+        assert_eq!(id(&hw(31.8, 20.0)), Some("qwen4-35b-a3b-q4_k_m"));
+        assert_eq!(id(&hw(128.0, 100.0)), Some("qwen4-35b-a3b-q4_k_m"));
         // 4 GB: below every tier but the 1.5B still runs (needs ~2 GiB + 2 GiB).
         assert_eq!(
             id(&hw(4.0, 2.5)),
@@ -843,6 +908,24 @@ mod tests {
         assert!((6.0..6.5).contains(&gib_need(need("qwen3.5-9b-q4_k_m"))));
         assert!((12.0..13.0).contains(&gib_need(need("gpt-oss-20b-mxfp4"))));
         assert!((20.0..21.0).contains(&gib_need(need("qwen3.5-35b-a3b-q4_k_m"))));
+        // Qwen 4: 30.6 GiB of files, of which the 10.7 GiB n-gram table stays
+        // on disk, so about 20.8 GiB in memory.
+        let q4 = need("qwen4-35b-a3b-q4_k_m");
+        assert!((20.5..21.0).contains(&gib_need(q4)));
+        assert_eq!(q4.disk_only, 11_520_000_000);
+    }
+
+    #[test]
+    fn a_24_gb_card_runs_qwen4_whole_and_a_16_gb_card_keeps_gpt_oss() {
+        let id = |mib| recommend(&with_gpu(hw(31.0, 20.0), mib, mib - 300)).map(|e| e.id);
+        // 24 GB cards (RTX 3090/4090) report 24576 MiB, some a little less.
+        assert_eq!(id(24576), Some("qwen4-35b-a3b-q4_k_m"));
+        assert_eq!(id(24564), Some("qwen4-35b-a3b-q4_k_m"));
+        assert_eq!(id(16384), Some("gpt-oss-20b-mxfp4"));
+        let q4 = find("qwen4-35b-a3b-q4_k_m").unwrap();
+        let r = fit(q4, &with_gpu(hw(31.0, 20.0), 24576, 24000), q4.ctx_size);
+        assert_eq!(r.placement, Placement::Gpu);
+        assert_eq!(r.fit, Fit::Fits);
     }
 
     #[test]
@@ -918,7 +1001,10 @@ mod tests {
             crate::constants::defaults::DEFAULT_MODEL,
             crate::constants::models::DEFAULT_OLLAMA_MODEL
         );
-        let nine = OLLAMA_MODELS.last().unwrap();
+        let nine = OLLAMA_MODELS
+            .iter()
+            .find(|m| m.tag == crate::constants::models::DEFAULT_OLLAMA_MODEL)
+            .unwrap();
         assert_eq!(nine.tag, "qwen3.5:9b");
         for mib in [8192, 8188] {
             assert_eq!(
@@ -950,13 +1036,34 @@ mod tests {
     }
 
     #[test]
+    fn ollama_qwen4_only_for_the_biggest_cards_and_machines() {
+        // 24 GB cards and 32 GB machines stay on the 9B through Ollama: its
+        // 37 GB download is counted whole.
+        assert_eq!(
+            recommend_ollama(&with_gpu(hw(31.0, 20.0), 24576, 24000)).tag,
+            "qwen3.5:9b"
+        );
+        assert_eq!(recommend_ollama(&hw(31.0, 20.0)).tag, "qwen3.5:9b");
+        // 48 GB cards and 64 GB machines get Qwen 4.
+        assert_eq!(
+            recommend_ollama(&with_gpu(hw(62.0, 40.0), 49152, 48000)).tag,
+            "qwen4:35b-a3b"
+        );
+        assert_eq!(recommend_ollama(&hw(62.0, 40.0)).tag, "qwen4:35b-a3b");
+    }
+
+    #[test]
     fn ollama_tags_are_sorted_and_tiered_like_the_catalog() {
         for w in OLLAMA_MODELS.windows(2) {
             assert!(w[0].size < w[1].size);
             assert!(w[0].min_ram <= w[1].min_ram);
         }
         for m in OLLAMA_MODELS {
-            assert!(m.tag.starts_with("qwen3.5:"), "{}", m.tag);
+            assert!(
+                m.tag.starts_with("qwen3.5:") || m.tag.starts_with("qwen4:"),
+                "{}",
+                m.tag
+            );
             assert!(
                 m.min_ram >= m.runtime_bytes(OLLAMA_CTX) + OS_IDE_RESERVE,
                 "{} RAM tier too low",
