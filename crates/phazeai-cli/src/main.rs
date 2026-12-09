@@ -91,6 +91,10 @@ enum Command {
     /// Agents in their own git worktrees: run several at once, list them,
     /// merge or remove one.
     Worktree(phazeai_cli::worktrees::WorktreeArgs),
+    /// Control the agent on this computer from your phone: open the address
+    /// it prints in the phone's browser (same network), type the pairing
+    /// code, then send requests and allow or deny its tool calls from there.
+    Remote(phazeai_cli::remote_cmd::RemoteArgs),
 }
 
 /// In the TUI, log to a file: anything written to stderr would corrupt the
@@ -178,9 +182,9 @@ async fn start_local_ai_if_selected(
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(mut cli: Cli) -> Result<()> {
     use std::io::{IsTerminal, Read};
-    match cli.command {
+    let remote = match cli.command.take() {
         Some(Command::Eval(args)) => {
             init_tracing(false);
             return phazeai_cli::eval::run(args).await;
@@ -197,10 +201,12 @@ async fn run(cli: Cli) -> Result<()> {
             init_tracing(false);
             return phazeai_cli::worktrees::run(args).await;
         }
-        None => {}
-    }
+        // Set up like a single-prompt run (project, settings, local AI) below.
+        Some(Command::Remote(args)) => Some(args),
+        None => None,
+    };
     let stdin_piped = !std::io::stdin().is_terminal();
-    let tui = cli.prompt.is_none() && !stdin_piped;
+    let tui = remote.is_none() && cli.prompt.is_none() && !stdin_piped;
     init_tracing(tui);
 
     // Anonymous telemetry — single fire-and-forget ping, no personal data
@@ -312,6 +318,15 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     let color = ColorMode::detect(cli.no_color);
+
+    if let Some(args) = remote {
+        let result =
+            phazeai_cli::remote_cmd::run(args, &settings, extra_instructions.as_deref()).await;
+        if let Some(wt) = &worktree {
+            phazeai_cli::worktrees::leave(wt, None);
+        }
+        return result;
+    }
 
     let mut stdin_data = String::new();
     if stdin_piped {

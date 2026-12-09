@@ -25,6 +25,7 @@ pub mod permissions;
 pub mod privacy;
 pub mod process;
 pub mod project;
+pub mod remote;
 pub mod review;
 pub mod search;
 pub mod skills;

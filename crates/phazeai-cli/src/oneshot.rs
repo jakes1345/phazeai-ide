@@ -129,7 +129,7 @@ pub fn approval_fn(allow: Allow, can_ask: bool, refusals: Refusals) -> phazeai_c
     })
 }
 
-fn risk_label(permission: ToolPermission) -> &'static str {
+pub fn risk_label(permission: ToolPermission) -> &'static str {
     match permission {
         ToolPermission::ReadOnly => "read-only",
         ToolPermission::Write => "changes files",
