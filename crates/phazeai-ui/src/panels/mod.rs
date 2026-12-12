@@ -6,6 +6,7 @@ pub mod chat_markdown;
 pub mod composer;
 pub mod containers;
 pub mod design;
+pub(crate) mod diff_review;
 pub mod editor;
 pub mod explorer;
 pub mod extensions;

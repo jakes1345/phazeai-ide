@@ -32,6 +32,17 @@ struct Run {
     files: Vec<FileEdit>,
 }
 
+/// One file a run wrote, as [`Checkpoints::current_changes`] shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunChange {
+    pub path: PathBuf,
+    /// What the file held before the run first wrote it; `None`: the run
+    /// created it.
+    pub before: Option<Vec<u8>>,
+    /// What the run last wrote there.
+    pub after: Vec<u8>,
+}
+
 /// The runs of a conversation, oldest first.
 #[derive(Debug, Default)]
 pub struct Checkpoints {
@@ -124,6 +135,26 @@ impl Checkpoints {
                 written: written.to_vec(),
             }),
         }
+    }
+
+    /// The files the run started last ([`Self::begin_run`]) has written,
+    /// in the order it first wrote them, each with what it held before the
+    /// run and what the run last wrote. Empty when that run wrote nothing
+    /// (an earlier run's edits are never shown as this one's).
+    pub fn current_changes(&self) -> Vec<RunChange> {
+        self.runs
+            .last()
+            .map(|run| {
+                run.files
+                    .iter()
+                    .map(|f| RunChange {
+                        path: f.path.clone(),
+                        before: f.original.clone(),
+                        after: f.written.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// How many runs have edits that can be undone.
@@ -254,6 +285,37 @@ mod tests {
         assert_eq!(cp.undo_last().unwrap().label, "one");
         assert_eq!(read(&a), "0");
         assert_eq!(cp.undoable(), 0);
+    }
+
+    #[test]
+    fn current_changes_are_this_runs_writes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.rs"), dir.path().join("b.rs"));
+        let mut cp = Checkpoints::new();
+        assert!(cp.current_changes().is_empty());
+        cp.begin_run("first");
+        cp.record(&a, Some(b"0"), b"1");
+        cp.record(&b, None, b"new");
+        cp.record(&a, Some(b"1"), b"2");
+        assert_eq!(
+            cp.current_changes(),
+            [
+                RunChange {
+                    path: a.clone(),
+                    before: Some(b"0".to_vec()),
+                    after: b"2".to_vec(),
+                },
+                RunChange {
+                    path: b,
+                    before: None,
+                    after: b"new".to_vec(),
+                },
+            ]
+        );
+        // A run that writes nothing shows nothing, not the run before it.
+        cp.begin_run("a question");
+        assert!(cp.current_changes().is_empty());
+        assert_eq!(cp.last_files(), [a.clone(), dir.path().join("b.rs")]);
     }
 
     #[test]

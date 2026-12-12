@@ -1,7 +1,9 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use floem::{
@@ -12,10 +14,12 @@ use floem::{
 };
 use phazeai_core::context::system_prompt::{collect_git_info, SystemPromptBuilder};
 use phazeai_core::cost::metered_call;
+use phazeai_core::git::{Content, Snapshot};
 use phazeai_core::tools::{BashTool, ToolApprovalManager, ToolPermission, ToolRegistry};
-use phazeai_core::{Agent, AgentEvent, ApprovalFn, Settings};
+use phazeai_core::{Agent, AgentEvent, ApprovalFn, Checkpoints, RunChange, Settings};
 use serde_json::Value;
 
+use super::diff_review::{change_text, diff_view_rows, DiffViewRow};
 use crate::components::button::{phaze_button, ButtonVariant};
 use crate::domain_state::IdeState;
 use crate::util::safe_get;
@@ -86,16 +90,17 @@ enum ComposerUpdate {
     ToolApprovalRequest {
         name: String,
         params: Value,
-        /// For a file write: the change it would make, to review before
-        /// answering (the agent's diff hook). `None` for other tools.
-        diff: Option<Vec<DiffLine>>,
+        /// For a file write: the file as it is and as the write would leave
+        /// it, to review (and keep only some of) before answering (the
+        /// agent's diff hook). `None` for other tools.
+        change: Option<(String, String)>,
         reply: SyncSender<ApprovalResponse>,
     },
     /// Agent run completed.
     Done { iterations: usize },
     /// Error occurred.
     Err(String),
-    /// Git diff output after completion.
+    /// The files the run changed, once it has finished.
     DiffOutput(Vec<DiffCard>),
     /// MCP stdio server(s) restarted.
     McpStatus(String),
@@ -109,9 +114,12 @@ enum ComposerUpdate {
     },
 }
 
+/// One file a run changed, as the list under the run shows it.
 #[derive(Clone, Debug)]
 struct DiffCard {
     file: String,
+    /// What to know about it, e.g. that Undo doesn't cover it.
+    note: Option<String>,
     diff: String,
 }
 
@@ -144,7 +152,7 @@ struct PendingApproval {
     tool_name: String,
     params: Value,
     /// The change a file write would make (see `ToolApprovalRequest`).
-    diff: Option<Vec<DiffLine>>,
+    change: Option<(String, String)>,
     /// The waiting call's own answer channel.
     reply: SyncSender<ApprovalResponse>,
 }
@@ -163,6 +171,9 @@ impl PendingApproval {
 enum ApprovalResponse {
     Approved,
     Denied,
+    /// For a file write: write only the hunks marked true, by index in
+    /// `phazeai_core::review::hunks(before, after)`.
+    Keep(Vec<bool>),
 }
 
 /// How long a tool call waits for the user's answer before it counts as denied.
@@ -190,7 +201,7 @@ fn approval_fn(mode: ComposerApprovalMode, updates: SyncSender<ComposerUpdate>) 
             let _ = updates.send(ComposerUpdate::ToolApprovalRequest {
                 name: tool_name,
                 params,
-                diff: None,
+                change: None,
                 reply,
             });
             // Wait off the runtime's thread; no answer in time counts as Deny.
@@ -218,62 +229,10 @@ fn is_reviewed_write(tool_name: &str) -> bool {
     matches!(tool_name, "write_file" | "edit_file")
 }
 
-/// One line of a change as the approval prompt shows it: `'-'` removed,
-/// `'+'` added, `' '` unchanged, `'…'` a run of unchanged lines left out.
-type DiffLine = (char, String);
-
-/// Unchanged lines shown on each side of a change.
-const DIFF_CONTEXT: usize = 2;
-
-/// The change from `before` to `after` as lines to show: every removed and
-/// added line, with a little unchanged context around each hunk and longer
-/// unchanged runs folded into one line.
-fn diff_lines(before: &str, after: &str) -> Vec<DiffLine> {
-    use phazeai_core::review::Row;
-    let rows = phazeai_core::review::rows(before, after);
-    let line = |kind: char, text: &str| (kind, text.trim_end_matches(['\n', '\r']).to_string());
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < rows.len() {
-        match &rows[i] {
-            Row::Hunk { removed, added, .. } => {
-                out.extend(removed.iter().map(|t| line('-', t)));
-                out.extend(added.iter().map(|t| line('+', t)));
-                i += 1;
-            }
-            Row::Same(_) => {
-                // A run of unchanged lines, between hunks (or at an end).
-                let start = i;
-                while i < rows.len() && matches!(rows[i], Row::Same(_)) {
-                    i += 1;
-                }
-                let run: Vec<&str> = rows[start..i]
-                    .iter()
-                    .map(|r| match r {
-                        Row::Same(t) => t.as_str(),
-                        Row::Hunk { .. } => unreachable!(),
-                    })
-                    .collect();
-                let lead = if start == 0 { 0 } else { DIFF_CONTEXT };
-                let trail = if i == rows.len() { 0 } else { DIFF_CONTEXT };
-                if run.len() <= lead + trail + 1 {
-                    out.extend(run.iter().map(|t| line(' ', t)));
-                } else {
-                    out.extend(run[..lead].iter().map(|t| line(' ', t)));
-                    let folded = run.len() - lead - trail;
-                    out.push(('…', format!("{folded} unchanged lines")));
-                    out.extend(run[run.len() - trail..].iter().map(|t| line(' ', t)));
-                }
-            }
-        }
-    }
-    out
-}
-
 /// The agent's diff hook for a run that reviews writes: each planned file
 /// write is put to the user as its diff and waits for the answer, exactly as
 /// other tool calls do (its own reply channel, Deny on timeout). Approve
-/// writes the change shown; anything else writes nothing.
+/// writes the change shown, Keep only the hunks kept; Deny writes nothing.
 fn diff_hook(
     updates: SyncSender<ComposerUpdate>,
     root: std::path::PathBuf,
@@ -290,7 +249,7 @@ fn diff_hook(
             let _ = updates.send(ComposerUpdate::ToolApprovalRequest {
                 name: "write".to_string(),
                 params: serde_json::json!({ "path": shown }),
-                diff: Some(diff_lines(&before, &after)),
+                change: Some((before, after)),
                 reply,
             });
             let answer = tokio::task::spawn_blocking(move || {
@@ -303,6 +262,7 @@ fn diff_hook(
             match answer {
                 ApprovalResponse::Approved => phazeai_core::agent::DiffAnswer::Approve,
                 ApprovalResponse::Denied => phazeai_core::agent::DiffAnswer::Reject,
+                ApprovalResponse::Keep(keep) => phazeai_core::agent::DiffAnswer::Keep(keep),
             }
         })
     })
@@ -328,6 +288,13 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
 
     // Pending approval — Some when the agent is waiting for the user.
     let pending_approval: RwSignal<Option<PendingApproval>> = create_rw_signal(None);
+    // For a pending file write: one entry per hunk, kept (true) or undone.
+    let pending_keep: RwSignal<Vec<bool>> = create_rw_signal(Vec::new());
+
+    // What each run wrote through the agent's file tools, so "Undo last run"
+    // can put it back; `undoable` counts the runs that can be undone.
+    let checkpoints: SharedCheckpoints = Arc::new(Mutex::new(Checkpoints::new()));
+    let undoable = create_rw_signal(0usize);
 
     // Whether the workspace is a git repo.
     let is_git_repo: RwSignal<bool> = create_rw_signal(true);
@@ -353,6 +320,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
     let update_signal = create_signal_from_channel(update_rx);
 
     // Process incoming updates from the agent thread.
+    let update_checkpoints = checkpoints.clone();
     create_effect(move |_| {
         if let Some(update) = update_signal.get() {
             match update {
@@ -401,13 +369,13 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                 ComposerUpdate::ToolApprovalRequest {
                     name,
                     params,
-                    diff,
+                    change,
                     reply,
                 } => {
                     let pending = PendingApproval {
                         tool_name: name,
                         params,
-                        diff,
+                        change,
                         reply,
                     };
                     // Stop was clicked while this request was on its way: deny
@@ -428,6 +396,12 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                             path: path.clone(),
                         });
                     });
+                    pending_keep.set(match &pending.change {
+                        Some((before, after)) => {
+                            vec![true; phazeai_core::review::hunks(before, after).len()]
+                        }
+                        None => Vec::new(),
+                    });
                     pending_approval.set(Some(pending));
                 }
                 ComposerUpdate::Done { iterations } => {
@@ -442,6 +416,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                     is_running.set(false);
                     state.ai.thinking.set(false);
                     cancel_token.set(None);
+                    undoable.set(undoable_runs(&update_checkpoints));
                 }
                 ComposerUpdate::Err(e) => {
                     pending_approval.set(None);
@@ -455,6 +430,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                     is_running.set(false);
                     state.ai.thinking.set(false);
                     cancel_token.set(None);
+                    undoable.set(undoable_runs(&update_checkpoints));
                 }
                 ComposerUpdate::McpStatus(msg) | ComposerUpdate::Notice(msg) => {
                     event_log.update(|log| {
@@ -492,6 +468,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
         let workspace = state.project.workspace_root;
         // The shared code search (unless the settings turn it off) for the agent's tools.
         let code_search = state.project.code_search_if_enabled();
+        let checkpoints = checkpoints.clone();
         move || {
             let task = task_input.get();
             let trimmed = task.trim().to_string();
@@ -518,8 +495,12 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
             let ws = workspace.get_untracked();
             let mode = approval_mode.get_untracked();
             let code_search = code_search.clone();
+            let checkpoints = checkpoints.clone();
 
             std::thread::spawn(move || {
+                // The work tree as it was, to tell afterwards what else the
+                // run changed (a command it ran, say). None outside git.
+                let snapshot = Snapshot::take(&ws);
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -554,7 +535,8 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                         ))
                         .with_context_budget(settings.context_budget())
                         .with_max_iterations(settings.agent.max_iterations())
-                        .with_cancel_token(token);
+                        .with_cancel_token(token)
+                        .with_checkpoints(checkpoints.clone());
                     let permissions = Arc::new(settings.permissions(Some(&ws)));
                     for warning in permissions.warnings() {
                         tracing::warn!("permission rules: {warning}");
@@ -669,34 +651,32 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                                         phazeai_core::cleared_summary(results, inputs)
                                     )));
                                 }
+                                // Sent once the changed files are listed,
+                                // so Undo can't run before the list shows.
                                 AgentEvent::Complete { iterations } => {
-                                    let _ = tx2.send(ComposerUpdate::Done { iterations });
-                                    break;
+                                    return Some(ComposerUpdate::Done { iterations });
                                 }
-                                AgentEvent::Error(e) => {
-                                    let _ = tx2.send(ComposerUpdate::Err(e));
-                                    break;
-                                }
+                                AgentEvent::Error(e) => return Some(ComposerUpdate::Err(e)),
                                 _ => {}
                             }
                         }
+                        None
                     };
 
-                    let _ = tokio::join!(run_fut, drain_fut);
+                    let (_, finished) = tokio::join!(run_fut, drain_fut);
 
-                    // After completion, get git diff to show changed files
-                    if let Ok(output) = phazeai_core::process::std_command("git")
-                        .args(["diff", "HEAD"])
-                        .current_dir(&ws)
-                        .output()
-                    {
-                        if output.status.success() {
-                            let diff_text = String::from_utf8_lossy(&output.stdout).to_string();
-                            let cards = parse_diff_cards(&diff_text);
-                            if !cards.is_empty() {
-                                let _ = tx.send(ComposerUpdate::DiffOutput(cards));
-                            }
-                        }
+                    // The files this run changed: what its file tools wrote,
+                    // then anything else in the work tree that changed.
+                    let written = checkpoints
+                        .lock()
+                        .map(|c| c.current_changes())
+                        .unwrap_or_default();
+                    let cards = changed_files(&ws, written, snapshot.as_ref());
+                    if !cards.is_empty() {
+                        let _ = tx.send(ComposerUpdate::DiffOutput(cards));
+                    }
+                    if let Some(finished) = finished {
+                        let _ = tx.send(finished);
                     }
                 });
             });
@@ -709,6 +689,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
             pending.answer(response);
         }
         pending_approval.set(None);
+        pending_keep.set(Vec::new());
     };
 
     let stop_action = move || {
@@ -952,7 +933,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
             // Description
             label(move || {
                 if let Some(pa) = pending_approval.get() {
-                    if pa.diff.is_some() {
+                    if pa.change.is_some() {
                         return format!(
                             "Review change: {}",
                             extract_path_from_params("write_file", &pa.params).unwrap_or_default()
@@ -976,45 +957,100 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                     .font_weight(floem::text::Weight::BOLD)
                     .margin_bottom(6.0)
             }),
-            // The change a file write would make, when the prompt is one.
+            // The change a file write would make, when the prompt is one:
+            // each hunk under a header whose button keeps or undoes it.
             scroll(
                 dyn_stack(
                     move || {
                         pending_approval
                             .get()
-                            .and_then(|pa| pa.diff)
+                            .and_then(|pa| pa.change)
+                            .map(|(before, after)| diff_view_rows(&before, &after))
                             .unwrap_or_default()
-                            .into_iter()
-                            .enumerate()
                     },
-                    |(i, (kind, text))| (*i, *kind, text.clone()),
-                    move |(_, (kind, text))| {
-                        let shown = if kind == '…' {
-                            format!("  … {text}")
-                        } else {
-                            format!("{kind} {text}")
-                        };
-                        label(move || shown.clone()).style(move |s| {
-                            let p = theme.get().palette;
-                            let (color, bg) = match kind {
-                                '-' => (p.error, p.error.with_alpha(0.10)),
-                                '+' => (p.success, p.success.with_alpha(0.10)),
-                                _ => (p.text_muted, floem::peniko::Color::TRANSPARENT),
+                    |row: &DiffViewRow| row.key(),
+                    move |row: DiffViewRow| match row {
+                        DiffViewRow::Header { hunk, total } => {
+                            let kept =
+                                move || pending_keep.get().get(hunk).copied().unwrap_or(true);
+                            h_stack((
+                                label(move || {
+                                    let state = if kept() { "kept" } else { "undone" };
+                                    format!("Change {} of {total} \u{b7} {state}", hunk + 1)
+                                })
+                                .style(move |s| {
+                                    s.font_size(11.0)
+                                        .color(theme.get().palette.text_muted)
+                                        .flex_grow(1.0)
+                                }),
+                                label(move || if kept() { "Undo" } else { "Keep" })
+                                    .style(move |s| {
+                                        let p = theme.get().palette;
+                                        s.font_size(11.0)
+                                            .color(p.accent)
+                                            .padding_horiz(8.0)
+                                            .padding_vert(1.0)
+                                            .border(1.0)
+                                            .border_color(p.glass_border)
+                                            .border_radius(4.0)
+                                            .cursor(floem::style::CursorStyle::Pointer)
+                                    })
+                                    .on_click_stop(move |_| {
+                                        pending_keep.update(|keep| {
+                                            if let Some(k) = keep.get_mut(hunk) {
+                                                *k = !*k;
+                                            }
+                                        });
+                                    }),
+                            ))
+                            .style(move |s| {
+                                let p = theme.get().palette;
+                                s.items_center()
+                                    .width_full()
+                                    .padding_horiz(6.0)
+                                    .padding_vert(3.0)
+                                    .margin_top(4.0)
+                                    .background(p.bg_elevated)
+                            })
+                            .into_any()
+                        }
+                        DiffViewRow::Line {
+                            tag, text, hunk, ..
+                        } => {
+                            // An undone hunk is shown faded: it will not be written.
+                            let undone = move || {
+                                hunk.is_some_and(|h| {
+                                    !pending_keep.get().get(h).copied().unwrap_or(true)
+                                })
                             };
-                            s.font_size(11.0)
-                                .font_family("monospace".to_string())
-                                .color(color)
-                                .background(bg)
-                                .width_full()
-                                .min_width(0.0)
-                        })
+                            let shown = format!("{tag} {}", text.trim_end_matches(['\n', '\r']));
+                            label(move || shown.clone())
+                                .style(move |s| {
+                                    let p = theme.get().palette;
+                                    let (color, bg) = match tag {
+                                        _ if undone() => {
+                                            (p.text_muted, floem::peniko::Color::TRANSPARENT)
+                                        }
+                                        '-' => (p.error, p.error.with_alpha(0.10)),
+                                        '+' => (p.success, p.success.with_alpha(0.10)),
+                                        _ => (p.text_muted, floem::peniko::Color::TRANSPARENT),
+                                    };
+                                    s.font_size(11.0)
+                                        .font_family("monospace".to_string())
+                                        .color(color)
+                                        .background(bg)
+                                        .width_full()
+                                        .min_width(0.0)
+                                })
+                                .into_any()
+                        }
                     },
                 )
                 .style(|s| s.flex_col().width_full()),
             )
             .style(move |s| {
                 let p = theme.get().palette;
-                let has_diff = pending_approval.get().is_some_and(|pa| pa.diff.is_some());
+                let has_diff = pending_approval.get().is_some_and(|pa| pa.change.is_some());
                 s.width_full()
                     .max_height(260.0)
                     .margin_bottom(8.0)
@@ -1023,16 +1059,28 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                     .border_color(p.glass_border)
                     .apply_if(!has_diff, |s| s.display(floem::style::Display::None))
             }),
-            // Allow / Deny buttons
+            // Allow / Deny buttons. For a file write, Allow writes the
+            // hunks still kept: all of them unless some were undone.
             h_stack((
                 phaze_button("Allow", ButtonVariant::Primary, theme, move || {
-                    answer_pending(ApprovalResponse::Approved)
+                    answer_pending(allow_answer(&pending_keep.get_untracked()))
                 }),
                 phaze_button("Deny", ButtonVariant::Danger, theme, move || {
                     answer_pending(ApprovalResponse::Denied)
                 }),
+                label(move || {
+                    let keep = pending_keep.get();
+                    let kept = keep.iter().filter(|k| **k).count();
+                    match (kept, keep.len()) {
+                        (_, 0) => String::new(),
+                        (k, n) if k == n => String::new(),
+                        (0, _) => "Allow writes nothing: every change is undone".to_string(),
+                        (k, n) => format!("Allow writes {k} of {n} changes"),
+                    }
+                })
+                .style(move |s| s.font_size(11.0).color(theme.get().palette.text_muted)),
             ))
-            .style(|s| s.gap(8.0)),
+            .style(|s| s.gap(8.0).items_center()),
         ))
         .style(|s| s.width_full()),
     )
@@ -1154,10 +1202,13 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                 let cards = diff_cards.get_untracked();
                 let card = cards.get(idx).cloned().unwrap_or(DiffCard {
                     file: String::new(),
+                    note: None,
                     diff: String::new(),
                 });
                 let file = card.file.clone();
                 let diff = card.diff.clone();
+                let note = card.note.clone();
+                let has_note = note.is_some();
                 let expanded = create_rw_signal(true);
 
                 let file_row = container(
@@ -1210,7 +1261,18 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                         .apply_if(!expanded.get(), |s| s.display(floem::style::Display::None))
                 });
 
-                container(v_stack((file_row, diff_content)).style(|s| s.width_full()))
+                let note_row = label(move || note.clone().unwrap_or_default()).style(move |s| {
+                    let p = theme.get().palette;
+                    s.width_full()
+                        .padding_horiz(8.0)
+                        .padding_vert(4.0)
+                        .font_size(11.0)
+                        .color(p.warning)
+                        .background(p.bg_surface)
+                        .apply_if(!has_note, |s| s.display(floem::style::Display::None))
+                });
+
+                container(v_stack((file_row, note_row, diff_content)).style(|s| s.width_full()))
                     .style(move |s| s.width_full().margin_bottom(2.0))
             },
         )
@@ -1223,10 +1285,59 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
             .apply_if(!has_diffs, |s| s.display(floem::style::Display::None))
     });
 
-    let diff_header = container(label(|| "Changed Files".to_string())).style(move |s| {
+    // "Undo last run" puts back what the latest run with edits wrote through
+    // the agent's file tools, except files changed since.
+    let undo_action = {
+        let checkpoints = checkpoints.clone();
+        move || {
+            if is_running.get_untracked() {
+                return;
+            }
+            let Ok(mut cp) = checkpoints.lock() else {
+                return;
+            };
+            if let Some(report) = cp.undo_last() {
+                let summary = report.summary();
+                event_log.update(|log| {
+                    log.push(EventLogEntry {
+                        kind: EventKind::Done,
+                        text: summary.clone(),
+                        path: None,
+                    });
+                });
+                crate::app::show_toast(state.workbench.status_toast, summary);
+                diff_cards.set(Vec::new());
+            }
+            undoable.set(cp.undoable());
+        }
+    };
+    let undo_button = container(phaze_button(
+        "Undo last run",
+        ButtonVariant::Secondary,
+        theme,
+        undo_action,
+    ))
+    .style(move |s| {
+        let shown = undoable.get() > 0 && !is_running.get();
+        s.apply_if(!shown, |s| s.display(floem::style::Display::None))
+    });
+    let diff_header = h_stack((
+        label(move || {
+            let n = diff_cards.get().len();
+            match n {
+                0 => String::new(),
+                1 => "Changed 1 file".to_string(),
+                n => format!("Changed {n} files"),
+            }
+        })
+        .style(|s| s.flex_grow(1.0)),
+        undo_button,
+    ))
+    .style(move |s| {
         let p = theme.get().palette;
-        let has_diffs = !diff_cards.get().is_empty();
-        s.width_full()
+        let shown = !diff_cards.get().is_empty() || (undoable.get() > 0 && !is_running.get());
+        s.items_center()
+            .width_full()
             .padding_horiz(12.0)
             .padding_vert(6.0)
             .font_size(11.0)
@@ -1234,7 +1345,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
             .color(p.text_muted)
             .border_top(1.0)
             .border_color(p.glass_border)
-            .apply_if(!has_diffs, |s| s.display(floem::style::Display::None))
+            .apply_if(!shown, |s| s.display(floem::style::Display::None))
     });
 
     // ── Assemble ──────────────────────────────────────────────────────────────
@@ -1360,36 +1471,85 @@ fn format_tool_display(tool_name: &str, params: &Value) -> String {
     }
 }
 
-fn parse_diff_cards(diff_text: &str) -> Vec<DiffCard> {
-    let mut cards = Vec::new();
-    let mut current_file = String::new();
-    let mut current_diff = String::new();
+type SharedCheckpoints = Arc<Mutex<Checkpoints>>;
 
-    for line in diff_text.lines() {
-        if line.starts_with("diff --git") {
-            if !current_file.is_empty() {
-                cards.push(DiffCard {
-                    file: current_file.clone(),
-                    diff: current_diff.clone(),
-                });
-            }
-            // Extract filename: "diff --git a/foo b/foo" → "foo"
-            current_file = line.split(" b/").nth(1).unwrap_or("unknown").to_string();
-            current_diff = String::new();
-        } else if !current_file.is_empty() {
-            current_diff.push_str(line);
-            current_diff.push('\n');
-        }
+/// How many runs "Undo last run" can still undo.
+fn undoable_runs(checkpoints: &SharedCheckpoints) -> usize {
+    checkpoints.lock().map_or(0, |c| c.undoable())
+}
+
+/// What Allow answers for a file write with `keep` (one entry per hunk):
+/// the whole change, or only the hunks still kept.
+fn allow_answer(keep: &[bool]) -> ApprovalResponse {
+    if keep.iter().all(|k| *k) {
+        ApprovalResponse::Approved
+    } else {
+        ApprovalResponse::Keep(keep.to_vec())
     }
+}
 
-    if !current_file.is_empty() {
+/// Shown on a file the AI wrote that changed again after it did.
+const CHANGED_AGAIN: &str = "Changed again after the AI wrote it. Undo leaves this file as it is.";
+/// Shown on a file that changed during the run outside the AI's file edits.
+const NOT_BY_FILE_TOOLS: &str =
+    "Changed outside the AI's file edits (by a command it ran, or by you). Undo doesn't cover it.";
+
+/// The files a run changed, for the list under it: first each file the
+/// agent's file tools wrote (`written`, what Undo puts back), then any other
+/// file in the work tree that changed while the run went on, a command's
+/// output say (`snapshot`: the work tree before the run; without one, as
+/// outside git, only the tools' writes are known). Files that were already
+/// changed before the run and left alone are not listed.
+fn changed_files(ws: &Path, written: Vec<RunChange>, snapshot: Option<&Snapshot>) -> Vec<DiffCard> {
+    let mut cards = Vec::new();
+    let mut listed = HashSet::new();
+    for change in written {
+        listed.insert(file_key(&change.path));
+        let now = std::fs::read(&change.path).ok();
+        let note = (now.as_deref() != Some(change.after.as_slice())).then(|| CHANGED_AGAIN.into());
         cards.push(DiffCard {
-            file: current_file,
-            diff: current_diff,
+            file: shown_path(ws, &change.path),
+            note,
+            diff: change_text(change.before.as_deref(), now.as_deref()),
         });
     }
-
+    for change in snapshot.map(Snapshot::changes).unwrap_or_default() {
+        if listed.contains(&file_key(&change.path)) {
+            continue;
+        }
+        let diff = match (&change.before, &change.after) {
+            (Content::NotKept, _) | (_, Content::NotKept) => "(too large to show)".to_string(),
+            (before, after) => change_text(before.bytes(), after.bytes()),
+        };
+        cards.push(DiffCard {
+            file: shown_path(ws, &change.path),
+            note: Some(NOT_BY_FILE_TOOLS.into()),
+            diff,
+        });
+    }
     cards
+}
+
+/// `path` as one file whatever way it was spelled: resolved through links
+/// (its folder, when the file itself is gone).
+fn file_key(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `path` as the panel shows it: relative to the workspace when inside it.
+fn shown_path(ws: &Path, path: &Path) -> String {
+    let real_ws = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+    path.strip_prefix(ws)
+        .map(Path::to_path_buf)
+        .or_else(|_| file_key(path).strip_prefix(&real_ws).map(Path::to_path_buf))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| path.display().to_string())
 }
 
 #[cfg(test)]
@@ -1409,12 +1569,12 @@ mod tests {
             Ok(ComposerUpdate::ToolApprovalRequest {
                 name,
                 params,
-                diff,
+                change,
                 reply,
             }) => PendingApproval {
                 tool_name: name,
                 params,
-                diff,
+                change,
                 reply,
             },
             other => panic!("expected a prompt, got {other:?}"),
@@ -1565,12 +1725,11 @@ mod tests {
         ));
         let prompt = next_prompt(&shown);
         assert_eq!(prompt.params["path"], "src/lib.rs");
-        let diff = prompt
-            .diff
-            .clone()
-            .expect("a write's prompt shows its diff");
-        assert!(diff.contains(&('-', "let x = a + b;".into())));
-        assert!(diff.contains(&('+', "let x = a * b;".into())));
+        assert_eq!(
+            prompt.change,
+            Some((before.clone(), after.clone())),
+            "a write's prompt shows its change"
+        );
         prompt.answer(ApprovalResponse::Approved);
         assert_eq!(review.await.unwrap(), DiffAnswer::Approve);
 
@@ -1579,27 +1738,114 @@ mod tests {
         assert_eq!(review.await.unwrap(), DiffAnswer::Reject);
     }
 
-    /// The diff shows every changed line with two lines of context and folds
-    /// a longer unchanged run.
-    #[test]
-    fn diff_lines_keep_context_and_fold_long_unchanged_runs() {
-        let before: String = (1..=12).map(|n| format!("line {n}\n")).collect();
-        let after = before.replace("line 6\n", "line six\n");
-        let lines = super::diff_lines(&before, &after);
-        let kinds: String = lines.iter().map(|(k, _)| *k).collect();
-        // 5 lines before the change fold to "…" + 2 context; 6 after to 2 + "…".
-        assert_eq!(kinds, "…  -+  …");
-        assert_eq!(lines[0].1, "3 unchanged lines");
-        assert_eq!(lines[1].1, "line 4");
-        assert_eq!(lines[3], ('-', "line 6".into()));
-        assert_eq!(lines[4], ('+', "line six".into()));
-        assert_eq!(lines[7].1, "4 unchanged lines");
+    /// Undoing some hunks of a write and clicking Allow writes only the
+    /// hunks still kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn allow_writes_only_the_hunks_still_kept() {
+        use phazeai_core::agent::DiffAnswer;
+        assert!(matches!(
+            super::allow_answer(&[true, true]),
+            ApprovalResponse::Approved
+        ));
+        assert!(matches!(
+            super::allow_answer(&[]),
+            ApprovalResponse::Approved
+        ));
+        assert!(matches!(
+            super::allow_answer(&[true, false]),
+            ApprovalResponse::Keep(ref k) if k == &[true, false]
+        ));
 
-        // A short file shows whole.
-        let lines = super::diff_lines("a\nb\n", "a\nc\n");
+        let (updates, shown) = sync_channel(16);
+        let hook = super::diff_hook(updates, "/work".into());
+        let before: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let after = before
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        let review = tokio::spawn(hook("/work/a.txt".into(), before.clone(), after.clone()));
+        let prompt = next_prompt(&shown);
+        let (b, a) = prompt.change.clone().unwrap();
+        // The panel keeps one entry per hunk the review shows.
+        assert_eq!(phazeai_core::review::hunks(&b, &a).len(), 2);
+        prompt.answer(super::allow_answer(&[false, true]));
+        assert_eq!(review.await.unwrap(), DiffAnswer::Keep(vec![false, true]));
+        // What the agent then writes: the second hunk only.
         assert_eq!(
-            lines,
-            vec![(' ', "a".into()), ('-', "b".into()), ('+', "c".into())]
+            phazeai_core::review::apply(&before, &after, &[false, true]),
+            before.replace("line 18\n", "line eighteen\n")
         );
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// The list under a run names exactly what it changed: what its file
+    /// tools wrote, then what else changed (a command's output), and not the
+    /// changes that were there before it started.
+    #[test]
+    fn the_change_list_is_what_the_run_changed_and_says_what_undo_covers() {
+        use phazeai_core::{Checkpoints, RunChange};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::create_dir(root.join("src")).unwrap();
+        for (name, text) in [
+            ("src/a.rs", "a\n"),
+            ("src/b.rs", "b\n"),
+            ("notes.md", "n\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        // Uncommitted before the run: not the run's doing.
+        std::fs::write(root.join("notes.md"), "n, mine\n").unwrap();
+
+        let snapshot = phazeai_core::git::Snapshot::take(&root).unwrap();
+        let mut checkpoints = Checkpoints::new();
+        checkpoints.begin_run("tidy up");
+        // The run's file tools write a.rs and create c.rs ...
+        std::fs::write(root.join("src/a.rs"), "a2\n").unwrap();
+        checkpoints.record(&root.join("src/a.rs"), Some(b"a\n"), b"a2\n");
+        std::fs::write(root.join("src/c.rs"), "c\n").unwrap();
+        checkpoints.record(&root.join("src/c.rs"), None, b"c\n");
+        // ... and a command formats c.rs again and deletes b.rs.
+        std::fs::write(root.join("src/c.rs"), "c // formatted\n").unwrap();
+        std::fs::remove_file(root.join("src/b.rs")).unwrap();
+
+        let written: Vec<RunChange> = checkpoints.current_changes();
+        let cards = super::changed_files(&root, written, Some(&snapshot));
+        let files: Vec<&str> = cards.iter().map(|c| c.file.as_str()).collect();
+        assert_eq!(files, ["src/a.rs", "src/c.rs", "src/b.rs"]);
+        assert_eq!(cards[0].note, None);
+        assert_eq!(cards[0].diff, "- a\n+ a2");
+        assert_eq!(cards[1].note.as_deref(), Some(super::CHANGED_AGAIN));
+        assert_eq!(cards[1].diff, "(new file)\n+ c // formatted");
+        assert_eq!(cards[2].note.as_deref(), Some(super::NOT_BY_FILE_TOOLS));
+        assert_eq!(cards[2].diff, "(deleted)\n- b");
+
+        // Outside git only the file tools' writes are known.
+        let cards = super::changed_files(&root, checkpoints.current_changes(), None);
+        assert_eq!(cards.len(), 2);
+
+        // Undo puts back a.rs; c.rs changed since, so it stays.
+        let report = checkpoints.undo_last().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a.rs")).unwrap(),
+            "a\n"
+        );
+        assert_eq!(report.kept, [root.join("src/c.rs")]);
     }
 }
