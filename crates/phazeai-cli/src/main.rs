@@ -264,6 +264,8 @@ async fn run(mut cli: Cli) -> Result<()> {
     }
 
     let mut settings = phazeai_core::Settings::load();
+    // The fence around the agent's shell commands ([sandbox]).
+    phazeai_core::tools::command_sandbox::configure(settings.sandbox.clone());
 
     if let Some(ref provider) = cli.provider {
         let Some(p) = setup::parse_provider(provider) else {

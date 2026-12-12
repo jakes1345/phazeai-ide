@@ -125,6 +125,10 @@ pub async fn run(
             Allow::All => "everything",
         }
     );
+    println!(
+        "  {}",
+        phazeai_core::tools::command_sandbox::describe(&settings.sandbox)
+    );
     println!("  Press Ctrl+C to stop.");
     println!();
 

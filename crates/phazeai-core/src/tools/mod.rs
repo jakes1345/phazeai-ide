@@ -1,6 +1,7 @@
 mod approval;
 mod bash;
 mod browse;
+pub mod command_sandbox;
 pub mod copy_path;
 mod create_directory;
 mod delete_path;
