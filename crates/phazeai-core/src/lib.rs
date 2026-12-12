@@ -44,7 +44,7 @@ pub use agent::{
     DEFAULT_MAX_ITERATIONS, READ_ONLY_REFUSAL, RUN_PLAN_PROMPT,
 };
 pub use agent_event::{cleared_summary, AgentEvent};
-pub use checkpoint::{Checkpoints, UndoReport};
+pub use checkpoint::{Checkpoints, RunChange, UndoReport};
 pub use config::Settings;
 pub use context::{
     collect_git_info, ContextBuilder, ConversationHistory, ConversationMetadata, ConversationStore,

@@ -1,3 +1,4 @@
+use super::diff_review::{diff_view_rows, DiffViewRow};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -3180,102 +3181,6 @@ pub fn chat_panel(
     // the window's column, taller than the window, pushing the input bar
     // and the status bar off the bottom.
     .style(move |s| s.flex_col().width_full().height_full().min_height(0.0))
-}
-
-/// One row of the file-change review.
-#[derive(Clone, Debug, PartialEq)]
-enum DiffViewRow {
-    /// The header above a hunk, with its keep/undo button.
-    Header { hunk: usize, total: usize },
-    /// A line: `' '` unchanged (or `'⋯'` for folded unchanged lines), `'-'`
-    /// removed, `'+'` added; `hunk` is the hunk it belongs to.
-    Line {
-        n: usize,
-        tag: char,
-        text: String,
-        hunk: Option<usize>,
-    },
-}
-
-impl DiffViewRow {
-    fn key(&self) -> String {
-        match self {
-            Self::Header { hunk, total } => format!("h{hunk}/{total}"),
-            Self::Line { n, tag, text, .. } => format!("{n}{tag}{text}"),
-        }
-    }
-}
-
-/// Unchanged lines shown on each side of a hunk; longer runs fold.
-const DIFF_CONTEXT: usize = 3;
-
-/// The rows of the review for a change from `before` to `after`.
-fn diff_view_rows(before: &str, after: &str) -> Vec<DiffViewRow> {
-    use phazeai_core::review::Row;
-    let rows = phazeai_core::review::rows(before, after);
-    let total = rows
-        .iter()
-        .filter(|r| matches!(r, Row::Hunk { .. }))
-        .count();
-    let mut out = Vec::new();
-    let mut n = 0;
-    let mut line = |out: &mut Vec<DiffViewRow>, tag: char, text: String, hunk: Option<usize>| {
-        n += 1;
-        out.push(DiffViewRow::Line { n, tag, text, hunk });
-    };
-    let mut i = 0;
-    while i < rows.len() {
-        match &rows[i] {
-            Row::Hunk {
-                index,
-                removed,
-                added,
-            } => {
-                out.push(DiffViewRow::Header {
-                    hunk: *index,
-                    total,
-                });
-                for l in removed {
-                    line(&mut out, '-', l.clone(), Some(*index));
-                }
-                for l in added {
-                    line(&mut out, '+', l.clone(), Some(*index));
-                }
-                i += 1;
-            }
-            Row::Same(_) => {
-                let start = i;
-                while i < rows.len() && matches!(rows[i], Row::Same(_)) {
-                    i += 1;
-                }
-                let run: Vec<&str> = rows[start..i]
-                    .iter()
-                    .map(|r| match r {
-                        Row::Same(t) => t.as_str(),
-                        Row::Hunk { .. } => "",
-                    })
-                    .collect();
-                // Context after the hunk above and before the hunk below.
-                let head = if start == 0 { 0 } else { DIFF_CONTEXT };
-                let tail = if i == rows.len() { 0 } else { DIFF_CONTEXT };
-                if run.len() <= head + tail + 1 {
-                    for t in run {
-                        line(&mut out, ' ', t.to_string(), None);
-                    }
-                } else {
-                    for t in &run[..head] {
-                        line(&mut out, ' ', t.to_string(), None);
-                    }
-                    let folded = run.len() - head - tail;
-                    line(&mut out, '⋯', format!("{folded} unchanged lines"), None);
-                    for t in &run[run.len() - tail..] {
-                        line(&mut out, ' ', t.to_string(), None);
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
