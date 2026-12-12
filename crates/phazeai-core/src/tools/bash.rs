@@ -128,8 +128,15 @@ impl Tool for BashTool {
         // Capture pwd after command so we can track cwd changes (only on success)
         let wrapped_command = format!("{command} && echo \"PWD:$(pwd)\"");
 
-        let mut cmd = crate::process::tokio_command("bash");
-        cmd.arg("-c").arg(&wrapped_command).current_dir(&cwd);
+        // The command may read anything but write only inside the project,
+        // the temp folder and build caches (see `command_sandbox`).
+        let fence = super::command_sandbox::settings();
+        let project = sandbox::workspace_root().unwrap_or_else(|| cwd.clone());
+        let prepared = super::command_sandbox::prepare_shell(&wrapped_command, &project, &fence)
+            .map_err(|refused| PhazeError::tool("bash", refused.0))?;
+        let fenced = prepared.fenced_by.is_some();
+        let mut cmd = prepared.command();
+        cmd.current_dir(&cwd);
         // An interrupted run drops this future, which kills the shell and
         // whatever it started (its whole process group); so does the timeout.
         let output = crate::process::output_or_kill(cmd, Duration::from_secs(timeout_secs))
@@ -192,7 +199,13 @@ impl Tool for BashTool {
         // summary does not; runs of them are counted instead, and failures,
         // warnings and summaries stay where they were.
         let stdout = super::fold::fold_routine_lines(&stdout);
-        let stderr = super::fold::fold_routine_lines(&stderr);
+        let mut stderr = super::fold::fold_routine_lines(&stderr).into_owned();
+        if !status.success() {
+            if let Some(hint) = super::command_sandbox::denial_hint(&stderr, fenced) {
+                stderr.push('\n');
+                stderr.push_str(hint);
+            }
+        }
         Ok(serde_json::json!({
             "stdout": crate::text::cut_middle(&stdout, MAX_OUTPUT_BYTES),
             "stderr": crate::text::cut_middle(&stderr, MAX_OUTPUT_BYTES),
@@ -337,5 +350,41 @@ mod tests {
         assert_eq!(shell.cwd_now(), second_root);
         drop(shell);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn commands_write_in_the_project_and_a_fenced_write_outside_explains_itself() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let outside = dirs::home_dir().unwrap().join(format!(
+            "phaze-bash-fence-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _held = hold_root(&root);
+        let result = BashTool::default()
+            .execute(serde_json::json!({
+                "command": format!("echo in > inside.txt; echo out > '{}'", outside.display())
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("inside.txt")).unwrap(),
+            "in\n"
+        );
+        let stderr = result["stderr"].as_str().unwrap();
+        if super::super::command_sandbox::mechanism().is_some() {
+            assert!(
+                !outside.exists(),
+                "the write outside the project was fenced off"
+            );
+            assert_eq!(result["success"], false);
+            assert!(stderr.contains("Permission denied"), "{stderr}");
+            assert!(stderr.contains("[sandbox] allow_write"), "{stderr}");
+        } else {
+            // No fence on this system: the default ("auto") runs as before.
+            assert!(outside.exists());
+            assert!(!stderr.contains("[sandbox]"));
+        }
+        let _ = std::fs::remove_file(&outside);
     }
 }

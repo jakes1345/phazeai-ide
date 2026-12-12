@@ -26,6 +26,10 @@ pub struct Settings {
     /// [`crate::hooks`]).
     #[serde(skip_serializing_if = "crate::hooks::HookSettings::is_empty")]
     pub hooks: crate::hooks::HookSettings,
+    /// `[sandbox]`: the fence around the agent's shell commands (see
+    /// [`crate::tools::command_sandbox`]).
+    #[serde(skip_serializing_if = "crate::tools::command_sandbox::SandboxSettings::is_default")]
+    pub sandbox: crate::tools::command_sandbox::SandboxSettings,
 }
 
 /// `config.toml` as it is read. Not a field alias: serde refuses a file that
@@ -56,6 +60,8 @@ struct RawSettings {
     permissions: crate::permissions::PermissionSettings,
     #[serde(default)]
     hooks: crate::hooks::HookSettings,
+    #[serde(default)]
+    sandbox: crate::tools::command_sandbox::SandboxSettings,
 }
 
 impl From<RawSettings> for Settings {
@@ -71,6 +77,7 @@ impl From<RawSettings> for Settings {
             agent: raw.agent,
             permissions: raw.permissions,
             hooks: raw.hooks,
+            sandbox: raw.sandbox,
         }
     }
 }
@@ -471,6 +478,7 @@ impl Default for Settings {
             agent: AgentSettings::default(),
             permissions: Default::default(),
             hooks: Default::default(),
+            sandbox: Default::default(),
         }
     }
 }

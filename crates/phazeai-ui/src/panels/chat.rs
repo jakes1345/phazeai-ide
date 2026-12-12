@@ -1663,6 +1663,7 @@ pub fn chat_panel(
             // Re-read settings on every send so model/provider changes in the
             // settings panel take effect immediately (no restart needed).
             let live_settings = Settings::load();
+            phazeai_core::tools::command_sandbox::configure(live_settings.sandbox.clone());
             let hint = mode.get_untracked().system_hint();
             // #region agent log
             phazeai_core::debug_ndjson::log(
@@ -2162,6 +2163,7 @@ pub fn chat_panel(
                 let mut images = expanded.images;
                 images.extend(picked.images);
                 let live_settings = Settings::load();
+                phazeai_core::tools::command_sandbox::configure(live_settings.sandbox.clone());
                 let hint = mode.get_untracked().system_hint();
                 // #region agent log
                 phazeai_core::debug_ndjson::log(

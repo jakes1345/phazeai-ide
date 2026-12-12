@@ -4079,6 +4079,8 @@ pub fn launch_phaze_ide() {
 
     let is_first_run = !Settings::config_path().exists();
     let settings = Settings::load();
+    // The fence around the agent's shell commands ([sandbox]).
+    phazeai_core::tools::command_sandbox::configure(settings.sandbox.clone());
 
     // Built-in local AI: load the model in the background so it's ready by the
     // time the user asks something. Stopped in the WindowClosed handler.

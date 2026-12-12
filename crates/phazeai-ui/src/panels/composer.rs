@@ -534,6 +534,7 @@ pub fn composer_panel(state: IdeState) -> impl IntoView {
                 rt.block_on(async move {
                     // Build LLM client from settings
                     let settings = Settings::load();
+                    phazeai_core::tools::command_sandbox::configure(settings.sandbox.clone());
                     let client = match settings.build_llm_client() {
                         Ok(c) => c,
                         Err(e) => {
