@@ -1047,7 +1047,7 @@ fn system_prompt_builder(root: &Path, extra_instructions: Option<&str>) -> Syste
 /// The agent for one `-p` prompt, before its approval and cancel flag are
 /// attached: the model's context budget sizes both the system prompt and the
 /// conversation, as in the TUI.
-fn single_prompt_agent(
+pub(crate) fn single_prompt_agent(
     settings: &Settings,
     llm: Box<dyn LlmClient>,
     root: &Path,

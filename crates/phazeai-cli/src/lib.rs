@@ -13,6 +13,7 @@ pub mod markdown;
 pub mod models_cmd;
 pub mod oneshot;
 pub mod output;
+pub mod remote_cmd;
 pub mod review_cmd;
 pub mod setup;
 pub mod term;
