@@ -320,6 +320,14 @@ pub struct EditorSettings {
     /// prompt instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_model: Option<String>,
+    /// After an edit, offer the change you will likely make next elsewhere
+    /// in the file, for Tab (`crate::next_edit`). A rename is followed to the
+    /// old name's next use without any request.
+    pub next_edit: bool,
+    /// For a next edit that is not a rename, ask the small model, once per
+    /// typing pause and only when the inline completion had nothing to add.
+    /// Needs `ai_completions`; the privacy rules apply as for completions.
+    pub next_edit_model: bool,
 }
 
 impl Default for EditorSettings {
@@ -338,6 +346,8 @@ impl Default for EditorSettings {
             format_on_save: true,
             ai_completions: true,
             completion_model: None,
+            next_edit: true,
+            next_edit_model: true,
         }
     }
 }

@@ -6,7 +6,7 @@ pub mod workbench;
 use crate::theme::PhazeTheme;
 use floem::reactive::RwSignal;
 
-pub use ai::AiState;
+pub use ai::{AiState, NextEditShown, NextEditState};
 pub use editor::{EditorPrefs, EditorState};
 pub use project::ProjectState;
 pub use workbench::{SearchResult, WorkbenchState};

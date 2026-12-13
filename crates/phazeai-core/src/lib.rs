@@ -21,6 +21,7 @@ pub mod llm;
 pub mod local_ai;
 pub mod lsp;
 pub mod mcp;
+pub mod next_edit;
 pub mod permissions;
 pub mod privacy;
 pub mod process;
