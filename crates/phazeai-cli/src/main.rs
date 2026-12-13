@@ -95,6 +95,11 @@ enum Command {
     /// it prints in the phone's browser (same network), type the pairing
     /// code, then send requests and allow or deny its tool calls from there.
     Remote(phazeai_cli::remote_cmd::RemoteArgs),
+    /// Tasks the agent does by itself at set times on this computer (like
+    /// running the tests every night), listed in `.phazeai/schedules.toml`:
+    /// list them, turn them on or off, run one now, or keep running them
+    /// while the IDE is closed (`watch`).
+    Schedule(phazeai_cli::schedule_cmd::ScheduleArgs),
 }
 
 /// In the TUI, log to a file: anything written to stderr would corrupt the
@@ -200,6 +205,10 @@ async fn run(mut cli: Cli) -> Result<()> {
         Some(Command::Worktree(args)) => {
             init_tracing(false);
             return phazeai_cli::worktrees::run(args).await;
+        }
+        Some(Command::Schedule(args)) => {
+            init_tracing(false);
+            return phazeai_cli::schedule_cmd::run(args).await;
         }
         // Set up like a single-prompt run (project, settings, local AI) below.
         Some(Command::Remote(args)) => Some(args),

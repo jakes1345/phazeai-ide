@@ -232,6 +232,19 @@ SHA-256 + license per entry, all Apache-2.0). `hardware.rs` probes RAM/disk,
 (digest-verified; refuses without one), `server.rs` finds/starts/stops the
 server. Config lives in `[local_ai]`; UI in `panels/local_ai.rs`.
 
+### Scheduled runs (`phazeai-core/src/schedule/`)
+
+`.phazeai/schedules.toml` lists `[[task]]`s (`at`/`days` or `every`, `allow`,
+`worktree`, `catch_up`, `timeout_minutes`); `Schedule::parse` checks them and
+`due` decides from the recorded `TaskState` (`.phazeai/schedule-runs/state.json`)
+whether one runs now. `run_task` runs a `phazeai -p … --output-format json`
+child (own process group, time limit) and writes a Markdown report; `run_due`
+is one check (the IDE's `app/schedules.rs` thread every 30 s, `phazeai schedule
+watch`). Nothing runs unless `approval(root)` is `On`: the SHA-256 of the file
+the user turned on, kept in the config dir, so a changed file needs a new yes.
+Keep schedule runs going through the CLI child so they keep the privacy,
+sandbox and permission rules of `-p` mode.
+
 ### DAP Debugger (`phazeai-core/src/dap/` + `phazeai-ui/src/debug_session.rs`)
 
 `DapClient` spawns a debug adapter (lldb-dap / lldb-vscode / `gdb -i dap`) and

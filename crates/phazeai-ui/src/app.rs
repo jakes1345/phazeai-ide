@@ -1,6 +1,7 @@
 pub mod ex_command;
 mod menu;
 mod overlays;
+mod schedules;
 mod tool_root;
 use menu::menu_bar;
 use overlays::{
@@ -1347,6 +1348,22 @@ pub(crate) fn all_commands() -> Vec<PaletteCommand> {
                 };
                 show_toast(s.workbench.status_toast, msg);
             },
+        },
+        PaletteCommand {
+            label: "Scheduled Runs: Turn On",
+            action: schedules::turn_on,
+        },
+        PaletteCommand {
+            label: "Scheduled Runs: Turn Off",
+            action: schedules::turn_off,
+        },
+        PaletteCommand {
+            label: "Scheduled Runs: Edit Schedule",
+            action: schedules::edit,
+        },
+        PaletteCommand {
+            label: "Scheduled Runs: Open Latest Report",
+            action: schedules::open_latest_report,
         },
         PaletteCommand {
             label: "Toggle Minimap",
@@ -3443,6 +3460,8 @@ fn ide_root(state: IdeState) -> impl IntoView {
     crate::panels::privacy::install(&state);
     // And the agent's file sandbox, its relative paths and its shell.
     tool_root::install(state.project.workspace_root);
+    // Run the project's scheduled agent tasks while the IDE is open.
+    schedules::install(&state);
 
     // ── Inline completions ───────────────────────────────────────────────────
     // Each editor asks `phazeai_core::fim` after a typing pause and shows the

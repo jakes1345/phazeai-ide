@@ -15,6 +15,7 @@ pub mod oneshot;
 pub mod output;
 pub mod remote_cmd;
 pub mod review_cmd;
+pub mod schedule_cmd;
 pub mod setup;
 pub mod term;
 pub mod text;
