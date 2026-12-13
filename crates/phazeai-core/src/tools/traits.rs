@@ -269,6 +269,7 @@ impl Default for ToolRegistry {
         registry.register_deferred(Box::new(super::DiagnosticsTool));
         registry.register_deferred(Box::new(super::MemoryTool));
         registry.register_deferred(Box::new(super::BrowseTool));
+        registry.register_deferred(Box::new(super::BrowserTool));
         registry.register_deferred(Box::new(super::DownloadTool));
         registry.register_deferred(Box::new(super::ScreenshotTool));
         registry.register_deferred(Box::new(super::TodoTool));
@@ -307,6 +308,7 @@ impl ToolRegistry {
         registry.register_deferred(Box::new(super::DiagnosticsTool));
         registry.register_deferred(Box::new(super::MemoryTool));
         registry.register_deferred(Box::new(super::BrowseTool));
+        registry.register_deferred(Box::new(super::BrowserTool));
         registry.register_deferred(Box::new(super::DownloadTool));
         registry.register_deferred(Box::new(super::ScreenshotTool));
         registry.register_deferred(Box::new(super::TodoTool));

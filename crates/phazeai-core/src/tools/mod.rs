@@ -1,6 +1,7 @@
 mod approval;
 mod bash;
 mod browse;
+mod browser;
 pub mod command_sandbox;
 pub mod copy_path;
 mod create_directory;
@@ -31,6 +32,7 @@ mod web_search;
 pub use approval::{ToolApprovalManager, ToolApprovalMode, ToolPermission};
 pub use bash::BashTool;
 pub use browse::BrowseTool;
+pub use browser::BrowserTool;
 pub use copy_path::CopyPathTool;
 pub use create_directory::CreateDirectoryTool;
 pub use delete_path::DeletePathTool;

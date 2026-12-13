@@ -165,6 +165,12 @@ impl ToolApprovalManager {
             // and privacy checks).
             "todo" | "subagent" => ToolPermission::ReadOnly,
             // `memory` only writes its own store, and only when asked to.
+            // The browser's looking actions read the page and change nothing
+            // there; opening, clicking and typing act on it.
+            "browser" => match params.get("action").and_then(|v| v.as_str()) {
+                Some(a) if super::browser::READ_ACTIONS.contains(&a) => ToolPermission::ReadOnly,
+                _ => ToolPermission::Execute,
+            },
             "memory" => match params.get("action").and_then(|v| v.as_str()) {
                 Some("search" | "list") => ToolPermission::ReadOnly,
                 _ => ToolPermission::Write,
@@ -901,6 +907,31 @@ mod tests {
         assert_eq!(
             manager.classify_tool("build_search_index", &json!({})),
             ToolPermission::ReadOnly
+        );
+    }
+
+    /// Looking at the browser's page is read-only; acting on it, or an
+    /// action the classifier doesn't know, needs the approval a command does.
+    #[test]
+    fn the_browser_only_looks_without_asking() {
+        let manager = ToolApprovalManager::default();
+        for action in ["snapshot", "console", "screenshot"] {
+            assert_eq!(
+                manager.classify_tool("browser", &json!({"action": action})),
+                ToolPermission::ReadOnly,
+                "{action}"
+            );
+        }
+        for action in ["open", "click", "type", "press", "back", "close", "eval"] {
+            assert_eq!(
+                manager.classify_tool("browser", &json!({"action": action})),
+                ToolPermission::Execute,
+                "{action}"
+            );
+        }
+        assert_eq!(
+            manager.classify_tool("browser", &json!({})),
+            ToolPermission::Execute
         );
     }
 

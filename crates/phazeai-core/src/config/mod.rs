@@ -30,6 +30,9 @@ pub struct Settings {
     /// [`crate::tools::command_sandbox`]).
     #[serde(skip_serializing_if = "crate::tools::command_sandbox::SandboxSettings::is_default")]
     pub sandbox: crate::tools::command_sandbox::SandboxSettings,
+    /// `[browser]`: the browser the agent drives (see [`crate::browser`]).
+    #[serde(skip_serializing_if = "crate::browser::BrowserSettings::is_default")]
+    pub browser: crate::browser::BrowserSettings,
 }
 
 /// `config.toml` as it is read. Not a field alias: serde refuses a file that
@@ -62,6 +65,8 @@ struct RawSettings {
     hooks: crate::hooks::HookSettings,
     #[serde(default)]
     sandbox: crate::tools::command_sandbox::SandboxSettings,
+    #[serde(default)]
+    browser: crate::browser::BrowserSettings,
 }
 
 impl From<RawSettings> for Settings {
@@ -78,6 +83,7 @@ impl From<RawSettings> for Settings {
             permissions: raw.permissions,
             hooks: raw.hooks,
             sandbox: raw.sandbox,
+            browser: raw.browser,
         }
     }
 }
@@ -489,6 +495,7 @@ impl Default for Settings {
             permissions: Default::default(),
             hooks: Default::default(),
             sandbox: Default::default(),
+            browser: Default::default(),
         }
     }
 }
