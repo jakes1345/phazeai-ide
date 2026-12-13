@@ -834,6 +834,10 @@ impl IdeState {
             model: ai_model_sig,
             thinking: create_rw_signal(false),
             ghost_text: create_rw_signal(None),
+            next_edit: crate::domain_state::NextEditState {
+                shown: create_rw_signal(None),
+                apply: create_rw_signal(None),
+            },
             pending_chat_inject: create_rw_signal(None),
             inline_edit_open: create_rw_signal(false),
             inline_edit_query: create_rw_signal(String::new()),
@@ -3446,10 +3450,12 @@ fn ide_root(state: IdeState) -> impl IntoView {
     // are turned off.
     {
         let ghost_text = state.ai.ghost_text;
+        let next_edit = state.ai.next_edit.shown;
         let ai_completions = state.editor.ai_completions;
         create_effect(move |_| {
             if !ai_completions.get() {
                 ghost_text.set(None);
+                next_edit.set(None);
             }
         });
     }
@@ -3475,6 +3481,7 @@ fn ide_root(state: IdeState) -> impl IntoView {
         state.editor.open_tabs,
         state.editor.vim_motion,
         state.ai.ghost_text,
+        state.ai.next_edit,
         state.editor.auto_save,
         state.project.workspace_root.get_untracked(),
         state.editor.font_size,
@@ -3544,6 +3551,7 @@ fn ide_root(state: IdeState) -> impl IntoView {
         state.editor.split_open_tabs,
         state.editor.vim_motion,
         state.ai.ghost_text,
+        state.ai.next_edit,
         state.editor.auto_save,
         state.project.workspace_root.get_untracked(),
         state.editor.font_size,
@@ -3873,6 +3881,7 @@ fn ide_root(state: IdeState) -> impl IntoView {
         state.editor.split_down_tabs,
         state.editor.vim_motion,
         state.ai.ghost_text,
+        state.ai.next_edit,
         state.editor.auto_save,
         state.project.workspace_root.get_untracked(),
         state.editor.font_size,
@@ -4674,6 +4683,12 @@ pub(crate) fn handle_ide_key(state: &IdeState, key: &Key, modifiers: &Modifiers)
                     // Ghost text: insert at cursor, no prefix to delete.
                     state.editor.pending_completion.set(Some((suggestion, 0)));
                     state.ai.ghost_text.set(None);
+                    return true;
+                }
+                // Then the next edit offered after a change: Tab makes it.
+                if let Some(next) = state.ai.next_edit.shown.get() {
+                    state.ai.next_edit.shown.set(None);
+                    state.ai.next_edit.apply.set(Some(next));
                     return true;
                 }
                 // Tab also accepts LSP completion popup.

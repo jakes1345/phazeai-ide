@@ -1382,6 +1382,7 @@ pub fn editor_panel(
     open_tabs_out: RwSignal<Vec<PathBuf>>,
     vim_motion: RwSignal<Option<crate::app::VimMotion>>,
     ghost_text: RwSignal<Option<String>>,
+    next_edit: crate::domain_state::NextEditState,
     auto_save: RwSignal<bool>,
     workspace_root: std::path::PathBuf,
     font_size: RwSignal<u32>,
@@ -1498,6 +1499,16 @@ pub fn editor_panel(
         if let Some(text) = fim_signal.get() {
             let show = !text.is_empty() && ai_completions.get_untracked();
             ghost_text.set(show.then_some(text));
+        }
+    });
+    // Next-edit predictions (`phazeai_core::next_edit`) come the same way.
+    let (next_tx, next_rx) = std::sync::mpsc::sync_channel::<crate::domain_state::NextEditShown>(4);
+    let next_signal = create_signal_from_channel(next_rx);
+    create_effect(move |_| {
+        if let Some(found) = next_signal.get() {
+            if ai_completions.get_untracked() {
+                next_edit.shown.set(Some(found));
+            }
         }
     });
     // Vim yank register — shared across all tabs (yy copies here, p/P paste from here).
@@ -4503,16 +4514,19 @@ pub fn editor_panel(
                 });
             }
 
-            // ── Ghost text / FIM debounce ─────────────────────────────────
+            // ── Ghost text / FIM debounce, and the next edit ──────────────
             // Every cursor move on the active tab drops the shown suggestion
-            // and cancels one in flight. When the text changed too (you
-            // typed), a completion is asked for 300 ms later unless the
-            // cursor moved again; moving around without typing asks nothing,
-            // so a pause costs one request.
+            // and next edit, and cancels a request in flight. When the text
+            // changed too (you typed), the pause is handled 300 ms later
+            // unless the cursor moved again; moving around without typing
+            // asks nothing, so a pause costs at most one completion request
+            // and one next-edit request (the latter only when the completion
+            // had nothing to add and no rename explains the edit).
             {
                 let doc_for_fim = doc.clone();
                 let fim_gen2 = Arc::clone(&fim_gen);
                 let fim_tx2 = fim_tx.clone();
+                let next_tx2 = next_tx.clone();
                 let fim_file = tab.path.clone();
                 // The text the last request was for (`None`: not seen yet).
                 let fim_seen: Rc<RefCell<Option<u64>>> = Rc::new(RefCell::new(None));
@@ -4520,6 +4534,10 @@ pub fn editor_panel(
                 // backspacing to text already asked about, sends nothing.
                 let fim_memory = Arc::new(std::sync::Mutex::new(
                     phazeai_core::fim_memory::SuggestionMemory::new(),
+                ));
+                // This file's recent edits, seen at each pause.
+                let edit_history = Arc::new(std::sync::Mutex::new(
+                    phazeai_core::next_edit::EditHistory::new(),
                 ));
 
                 create_effect(move |_| {
@@ -4529,8 +4547,9 @@ pub fn editor_panel(
                     let offset = cursor_sig.get().offset();
                     // Bump generation: in-flight request with old gen is silently discarded.
                     let my_gen = fim_gen2.fetch_add(1, Ordering::SeqCst) + 1;
-                    // Clear stale suggestion whenever cursor moves.
+                    // Clear stale suggestions whenever cursor moves.
                     ghost_text.set(None);
+                    next_edit.shown.set(None);
                     // Nothing is sent while AI completions are off or for a denied file.
                     if !phazeai_core::fim::should_request_fim(
                         ai_completions.get_untracked(),
@@ -4555,26 +4574,39 @@ pub fn editor_panel(
                     };
                     // Only typing asks: the first look at a tab, and a cursor
                     // that moved over unchanged text, don't.
+                    let first_look = fim_seen.borrow().is_none();
                     let typed = fim_seen
                         .borrow_mut()
                         .replace(text_hash)
                         .is_some_and(|seen| seen != text_hash);
-                    if !typed || prefix.trim().is_empty() {
+                    if first_look {
+                        // The text edits are measured from.
+                        if let Ok(mut h) = edit_history.lock() {
+                            h.observe(&format!("{prefix}{suffix}"));
+                        }
+                    }
+                    if !typed {
                         return;
                     }
-                    let reuse = fim_memory
-                        .lock()
-                        .map(|mut m| m.at_pause(&prefix, &suffix))
-                        .unwrap_or(phazeai_core::fim_memory::AtPause::Ask);
-                    match reuse {
+                    let reuse = if prefix.trim().is_empty() {
+                        phazeai_core::fim_memory::AtPause::Nothing
+                    } else {
+                        fim_memory
+                            .lock()
+                            .map(|mut m| m.at_pause(&prefix, &suffix))
+                            .unwrap_or(phazeai_core::fim_memory::AtPause::Ask)
+                    };
+                    let ask_completion = match reuse {
                         phazeai_core::fim_memory::AtPause::Show(text) => {
                             ghost_text.set(Some(text));
-                            return;
+                            false
                         }
-                        phazeai_core::fim_memory::AtPause::Nothing => return,
-                        phazeai_core::fim_memory::AtPause::Ask => {}
-                    }
+                        phazeai_core::fim_memory::AtPause::Nothing => false,
+                        phazeai_core::fim_memory::AtPause::Ask => true,
+                    };
+                    let completion_shown = ghost_text.get_untracked().is_some();
                     let memory = Arc::clone(&fim_memory);
+                    let history = Arc::clone(&edit_history);
                     let fim_file = fim_file.clone();
                     let lang = fim_file
                         .extension()
@@ -4584,6 +4616,7 @@ pub fn editor_panel(
 
                     let gen_check = Arc::clone(&fim_gen2);
                     let tx = fim_tx2.clone();
+                    let next_tx = next_tx2.clone();
 
                     std::thread::spawn(move || {
                         // 300 ms debounce — if cursor moved, gen will have changed.
@@ -4591,6 +4624,40 @@ pub fn editor_panel(
                         if gen_check.load(Ordering::SeqCst) != my_gen {
                             return;
                         }
+                        let current = || gen_check.load(Ordering::SeqCst) == my_gen;
+                        let text = format!("{prefix}{suffix}");
+                        let cursor = prefix.len();
+                        let edits: Vec<phazeai_core::next_edit::Edit> = match history.lock() {
+                            Ok(mut h) => {
+                                h.observe(&text);
+                                h.edits().cloned().collect()
+                            }
+                            Err(_) => Vec::new(),
+                        };
+                        let settings = phazeai_core::Settings::load();
+                        let offer = |found: phazeai_core::next_edit::Prediction| {
+                            if current() && found.applies_to(&text) {
+                                let _ = next_tx.try_send(crate::domain_state::NextEditShown {
+                                    path: fim_file.clone(),
+                                    line: found.line_in(&text),
+                                    prediction: found,
+                                });
+                            }
+                        };
+                        // A rename is followed at once, with no request.
+                        let renamed = settings
+                            .editor
+                            .next_edit
+                            .then(|| edits.last())
+                            .flatten()
+                            .and_then(|latest| {
+                                phazeai_core::next_edit::follow_rename(&text, cursor, latest)
+                            });
+                        let had_rename = renamed.is_some();
+                        if let Some(found) = renamed {
+                            offer(found);
+                        }
+
                         let rt = match tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
@@ -4598,27 +4665,79 @@ pub fn editor_panel(
                             Ok(rt) => rt,
                             Err(_) => return,
                         };
-                        // `fim_complete` reads config.toml again, so AI
-                        // completions turned off during the wait send nothing.
-                        let answer = rt.block_on(phazeai_core::fim::fim_complete(
-                            &fim_file, &prefix, &suffix, &lang,
-                        ));
-                        // A failed request is not an answer: it may work
-                        // next time, so it isn't kept.
-                        let Ok(suggestion) = answer else {
-                            return;
-                        };
-
-                        // One last generation check before writing to channel.
-                        let current = gen_check.load(Ordering::SeqCst) == my_gen;
-                        let shown = current && !suggestion.is_empty();
-                        if let Ok(mut m) = memory.lock() {
-                            m.remember(&prefix, &suffix, &suggestion, shown);
+                        let mut suggested = completion_shown;
+                        if ask_completion {
+                            // `fim_complete` reads config.toml again, so AI
+                            // completions turned off during the wait send nothing.
+                            let answer = rt.block_on(phazeai_core::fim::fim_complete(
+                                &fim_file, &prefix, &suffix, &lang,
+                            ));
+                            // A failed request is not an answer: it may work
+                            // next time, so it isn't kept.
+                            let Ok(suggestion) = answer else {
+                                return;
+                            };
+                            // One last generation check before writing to channel.
+                            let shown = current() && !suggestion.is_empty();
+                            if let Ok(mut m) = memory.lock() {
+                                m.remember(&prefix, &suffix, &suggestion, shown);
+                            }
+                            if shown {
+                                let _ = tx.try_send(suggestion);
+                                suggested = true;
+                            }
                         }
-                        if shown {
-                            let _ = tx.try_send(suggestion);
+
+                        // Not a rename, and the completion had nothing to
+                        // add here: ask the model for the next edit.
+                        if had_rename
+                            || suggested
+                            || edits.is_empty()
+                            || !settings.editor.next_edit
+                            || !current()
+                        {
+                            return;
+                        }
+                        let policy = phazeai_core::privacy::active();
+                        let found = rt.block_on(phazeai_core::next_edit::predict(
+                            &settings, &policy, &fim_file, &lang, &text, cursor, &edits,
+                        ));
+                        if let Ok(Some(found)) = found {
+                            offer(found);
                         }
                     });
+                });
+            }
+
+            // ── Making the next edit (Tab) ────────────────────────────────
+            // Made only while the text under it still reads what was
+            // predicted; the cursor goes to the end of the change.
+            {
+                let doc_for_next = doc.clone();
+                let next_path = tab.path.clone();
+                create_effect(move |_| {
+                    let Some(next) = next_edit.apply.get() else {
+                        return;
+                    };
+                    if active_idx.get() != Some(i) || next.path != next_path {
+                        return;
+                    }
+                    next_edit.apply.set(None);
+                    let text = doc_for_next.text().to_string();
+                    let p = &next.prediction;
+                    if !p.applies_to(&text) {
+                        return;
+                    }
+                    doc_for_next.edit_single(
+                        Selection::region(p.offset, p.offset + p.old.len()),
+                        &p.new,
+                        EditType::Other,
+                    );
+                    cursor_sig.set(Cursor::new(
+                        CursorMode::Insert(Selection::caret(p.offset + p.new.len())),
+                        None,
+                        None,
+                    ));
                 });
             }
 
@@ -5567,12 +5686,10 @@ pub fn editor_panel(
     // Displays the first line of the suggestion; Tab accepts the full text.
     let ghost_strip = container(
         stack((
-            label(move || {
-                ghost_text
-                    .get()
-                    .as_deref()
-                    .map(ghost_preview)
-                    .unwrap_or_default()
+            label(move || match (ghost_text.get(), next_edit.shown.get()) {
+                (Some(text), _) => ghost_preview(&text),
+                (None, Some(next)) => next_edit_preview(&next),
+                (None, None) => String::new(),
             })
             .style(move |s| {
                 let p = theme.get().palette;
@@ -5581,7 +5698,14 @@ pub fn editor_panel(
                     .font_family("JetBrains Mono, Fira Code, Cascadia Code, monospace".to_string())
                     .flex_grow(1.0)
             }),
-            label(|| "  ↹ Tab to accept").style(move |s| {
+            label(move || {
+                if ghost_text.get().is_none() && next_edit.shown.get().is_some() {
+                    "  ↹ Tab to make it"
+                } else {
+                    "  ↹ Tab to accept"
+                }
+            })
+            .style(move |s| {
                 let p = theme.get().palette;
                 s.font_size(10.0).color(p.accent).padding_left(8.0)
             }),
@@ -5589,7 +5713,7 @@ pub fn editor_panel(
         .style(|s| s.flex_row().items_center().width_full()),
     )
     .style(move |s| {
-        let shown = ghost_text.get().is_some();
+        let shown = ghost_text.get().is_some() || next_edit.shown.get().is_some();
         let p = theme.get().palette;
         s.width_full()
             .height(26.0)
@@ -6660,6 +6784,25 @@ pub fn read_editorconfig(
 /// The ghost-text strip's line for a suggestion: its first line with
 /// something on it (a suggestion often starts with the newline that opens a
 /// block), and how many more lines Tab would insert.
+/// One line for a next edit: where it is and what changes.
+fn next_edit_preview(next: &crate::domain_state::NextEditShown) -> String {
+    let one_line = |t: &str| {
+        let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        match lines.as_slice() {
+            [] => "(nothing)".to_string(),
+            [only] => only.to_string(),
+            [first, rest @ ..] => format!("{first} (+{} lines)", rest.len()),
+        }
+    };
+    let p = &next.prediction;
+    format!(
+        "Next edit, line {}: {} \u{2192} {}",
+        next.line + 1,
+        one_line(&p.old),
+        one_line(&p.new)
+    )
+}
+
 fn ghost_preview(suggestion: &str) -> String {
     let lines: Vec<&str> = suggestion
         .lines()
@@ -7109,6 +7252,27 @@ mod tab_tests {
             "let x = 1;  (+1 more lines)"
         );
         assert_eq!(ghost_preview("\n  \n"), "");
+    }
+
+    #[test]
+    fn the_strip_names_a_next_edits_line_and_change() {
+        let shown = |old: &str, new: &str| crate::domain_state::NextEditShown {
+            path: "src/a.rs".into(),
+            line: 41,
+            prediction: phazeai_core::next_edit::Prediction {
+                offset: 0,
+                old: old.into(),
+                new: new.into(),
+            },
+        };
+        assert_eq!(
+            next_edit_preview(&shown("count", "total")),
+            "Next edit, line 42: count \u{2192} total"
+        );
+        assert_eq!(
+            next_edit_preview(&shown("    a(1);\n    b(1);", "    a(1, 2);")),
+            "Next edit, line 42: a(1); (+1 lines) \u{2192} a(1, 2);"
+        );
     }
 }
 
