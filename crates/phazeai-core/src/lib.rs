@@ -29,6 +29,7 @@ pub mod process;
 pub mod project;
 pub mod remote;
 pub mod review;
+pub mod schedule;
 pub mod search;
 pub mod skills;
 pub mod syntax;

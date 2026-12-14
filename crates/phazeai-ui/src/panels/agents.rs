@@ -50,7 +50,7 @@ pub(crate) fn find_cli(exe_dir: Option<&Path>, path: Option<&OsStr>) -> Option<P
 
 /// The directory of the running executable, links resolved (the IDE is often
 /// started through the `phazeai-ide` link).
-fn exe_dir() -> Option<PathBuf> {
+pub(crate) fn exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let exe = exe.canonicalize().unwrap_or(exe);
     exe.parent().map(Path::to_path_buf)
