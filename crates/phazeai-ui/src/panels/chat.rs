@@ -23,6 +23,7 @@ use phazeai_core::{
     ConversationStore, DiffAnswer, DiffHookFn, SavedConversation, SavedMessage, Settings, Skill,
 };
 
+use super::chat_find::ScrollWhenCurrent;
 use crate::{
     components::icon::{icons, phaze_icon},
     theme::PhazeTheme,
@@ -249,6 +250,42 @@ fn reply_view(text: &str, theme: RwSignal<PhazeTheme>) -> impl IntoView {
 /// message, so the key must change whenever what the row shows changes
 /// (the text streaming in, the end of loading, an error, which row is last);
 /// with the index alone, Floem keeps the old row and the reply never shows.
+/// One line of the History list: a conversation and what is shown under
+/// its title.
+#[derive(Clone)]
+struct HistoryRow {
+    meta: ConversationMetadata,
+    subtitle: String,
+}
+
+/// The History list: the recent conversations, or, while a search has
+/// answered, the conversations it found with a snippet of each.
+fn history_rows(
+    recent: Vec<ConversationMetadata>,
+    hits: Option<Vec<phazeai_core::ContentHit>>,
+) -> Vec<HistoryRow> {
+    match hits {
+        None => recent
+            .into_iter()
+            .map(|meta| HistoryRow {
+                subtitle: format!("{} msgs · {}", meta.message_count, meta.updated_at),
+                meta,
+            })
+            .collect(),
+        Some(hits) => hits
+            .into_iter()
+            .map(|h| HistoryRow {
+                subtitle: match h.matches {
+                    0 => format!("title · {}", h.snippet),
+                    1 => format!("1 message · {}", h.snippet),
+                    n => format!("{n} messages · {}", h.snippet),
+                },
+                meta: h.meta,
+            })
+            .collect(),
+    }
+}
+
 fn row_key(index: usize, msg: &ChatMessage, is_last: bool) -> (usize, u64, bool, bool, bool) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1218,6 +1255,9 @@ pub fn chat_panel(
 
     let conversation_id = create_rw_signal(initial_id);
     let messages: RwSignal<Vec<ChatMessage>> = create_rw_signal(initial_messages);
+    // Search inside the chat (see `chat_find`).
+    let find = super::chat_find::FindState::new();
+    find.follow(messages);
     let input_text = create_rw_signal(String::new());
     // Pictures picked with the attach button, sent with the next message.
     let pending_images: RwSignal<Vec<std::path::PathBuf>> = create_rw_signal(Vec::new());
@@ -1809,6 +1849,43 @@ pub fn chat_panel(
         })
     };
 
+    // Search inside this chat (also Ctrl+F while the chat has focus).
+    let find_btn = {
+        let hov = create_rw_signal(false);
+        container(phaze_icon(
+            icons::SEARCH,
+            12.0,
+            move |p| {
+                if find.open.get() {
+                    p.accent
+                } else {
+                    p.text_muted
+                }
+            },
+            theme,
+        ))
+        .style(move |s| {
+            let p = &theme.get().palette;
+            s.padding_horiz(6.0)
+                .padding_vert(4.0)
+                .margin_right(6.0)
+                .border_radius(4.0)
+                .cursor(floem::style::CursorStyle::Pointer)
+                .apply_if(hov.get() || find.open.get(), |s| {
+                    s.background(p.bg_elevated)
+                })
+        })
+        .on_event_stop(EventListener::PointerEnter, move |_| hov.set(true))
+        .on_event_stop(EventListener::PointerLeave, move |_| hov.set(false))
+        .on_click_stop(move |_| {
+            if find.open.get_untracked() {
+                find.close();
+            } else {
+                find.open.set(true);
+            }
+        })
+    };
+
     // Skill badge — shows the active skill name and clears it on click.
     let skill_badge = dyn_container(
         move || active_skill_name.get(),
@@ -1976,6 +2053,7 @@ pub fn chat_panel(
             skill_badge,
             model_chip,
             new_btn,
+            find_btn,
             history_btn,
         ))
         .style(|s| s.items_center().width_full()),
@@ -2440,7 +2518,7 @@ pub fn chat_panel(
             .style(move |s| {
                 let t = theme.get();
                 let p = &t.palette;
-                if is_user {
+                let s = if is_user {
                     // Your turn: a soft filled block, no border or glow.
                     s.width_full()
                         .padding_horiz(12.0)
@@ -2469,8 +2547,22 @@ pub fn chat_panel(
                         .padding_horiz(4.0)
                         .padding_vert(4.0)
                         .margin_bottom(14.0)
-                }
+                };
+                // Search inside the chat: an outline on each match, a
+                // stronger one with a tint on the current match.
+                let (is_match, is_current) = find.mark(i);
+                let accent = p.accent;
+                let tint = p.accent_dim;
+                s.apply_if(is_match, |s| {
+                    s.border(1.0)
+                        .border_color(accent.with_alpha(0.45))
+                        .border_radius(crate::tokens::radius::LG)
+                })
+                .apply_if(is_current, |s| {
+                    s.border(2.0).border_color(accent).background(tint)
+                })
             })
+            .scroll_when_current(find, i)
         },
     )
     .style(|s| s.flex_col().padding(10.0).gap(0.0).width_full());
@@ -2692,10 +2784,68 @@ pub fn chat_panel(
     let history_panel = {
         let load_conv = load_conv.clone();
         let delete_conv = delete_conv.clone();
+        // Search past chats by what was said in them: off the UI thread (it
+        // reads every saved conversation), a moment after typing stops, and
+        // only the newest search's answer is shown.
+        let history_query: RwSignal<String> = create_rw_signal(String::new());
+        let history_hits: RwSignal<Option<Vec<phazeai_core::ContentHit>>> = create_rw_signal(None);
+        let search_gen: RwSignal<u64> = create_rw_signal(0);
+        create_effect(move |_| {
+            let q = history_query.get();
+            let gen = search_gen.get_untracked().wrapping_add(1);
+            search_gen.set(gen);
+            if q.trim().is_empty() {
+                history_hits.set(None);
+                return;
+            }
+            floem::action::exec_after(std::time::Duration::from_millis(250), move |_| {
+                if search_gen.get_untracked() != gen {
+                    return;
+                }
+                let scope = floem::reactive::Scope::new();
+                let done = floem::ext_event::create_ext_action(
+                    scope,
+                    move |hits: Vec<phazeai_core::ContentHit>| {
+                        if search_gen.get_untracked() == gen {
+                            history_hits.set(Some(hits));
+                        }
+                        scope.dispose();
+                    },
+                );
+                std::thread::spawn(move || {
+                    let hits = ConversationStore::new()
+                        .and_then(|store| store.search_content(&q, 50))
+                        .unwrap_or_default();
+                    done(hits);
+                });
+            });
+        });
+        let search_box = text_input(history_query)
+            .placeholder("Search past chats")
+            .style(move |s| {
+                let p = theme.get().palette;
+                s.width_full()
+                    .font_size(12.0)
+                    .padding_horiz(8.0)
+                    .padding_vert(4.0)
+                    .border(1.0)
+                    .border_radius(4.0)
+                    .border_color(p.glass_border)
+                    .background(p.bg_deep)
+                    .color(p.text_primary)
+            });
+        let no_hits = label(|| "No past chats mention that.").style(move |s| {
+            let shown = history_hits.get().is_some_and(|h| h.is_empty());
+            s.font_size(11.0)
+                .padding(10.0)
+                .color(theme.get().palette.text_muted)
+                .apply_if(!shown, |s| s.display(floem::style::Display::None))
+        });
         let list = dyn_stack(
-            move || history_items.get(),
-            |meta: &ConversationMetadata| meta.id.clone(),
-            move |meta: ConversationMetadata| {
+            move || history_rows(history_items.get(), history_hits.get()),
+            |row: &HistoryRow| (row.meta.id.clone(), row.subtitle.clone()),
+            move |row: HistoryRow| {
+                let HistoryRow { meta, subtitle } = row;
                 let id_load = meta.id.clone();
                 let id_del = meta.id.clone();
                 let title = if meta.title.is_empty() {
@@ -2703,7 +2853,6 @@ pub fn chat_panel(
                 } else {
                     meta.title.clone()
                 };
-                let subtitle = format!("{} msgs · {}", meta.message_count, meta.updated_at);
                 let load_conv = load_conv.clone();
                 let delete_conv = delete_conv.clone();
                 let row_hov = create_rw_signal(false);
@@ -2724,7 +2873,14 @@ pub fn chat_panel(
                         .style(|s| s.flex_col()),
                     )
                     .style(|s| s.flex_grow(1.0))
-                    .on_click_stop(move |_| (load_conv)(id_load.clone())),
+                    .on_click_stop(move |_| {
+                        (load_conv)(id_load.clone());
+                        // Found by a search: show where in that chat.
+                        let q = history_query.get_untracked();
+                        if !q.trim().is_empty() && conversation_id.get_untracked() == id_load {
+                            find.open_on(q.trim());
+                        }
+                    }),
                     label(|| "×")
                         .style(move |s| {
                             s.font_size(16.0)
@@ -2757,7 +2913,15 @@ pub fn chat_panel(
         )
         .style(|s| s.flex_col().width_full());
 
-        container(scroll(list).style(|s| s.height(220.0).width_full())).style(move |s| {
+        container(
+            stack((
+                container(search_box).style(|s| s.width_full().padding(8.0)),
+                no_hits,
+                scroll(list).style(|s| s.height(220.0).width_full()),
+            ))
+            .style(|s| s.flex_col().width_full()),
+        )
+        .style(move |s| {
             let p = &theme.get().palette;
             s.width_full()
                 .background(p.glass_bg)
@@ -3170,6 +3334,7 @@ pub fn chat_panel(
     stack((
         header,
         history_panel,
+        super::chat_find::find_bar(find, theme),
         mode_tabs,
         messages_scroll,
         diff_overlay,
@@ -3181,6 +3346,16 @@ pub fn chat_panel(
     // the window's column, taller than the window, pushing the input bar
     // and the status bar off the bottom.
     .style(move |s| s.flex_col().width_full().height_full().min_height(0.0))
+    // Ctrl+F (Cmd+F) anywhere in the chat opens its search.
+    .on_event(EventListener::KeyDown, move |e| {
+        if let Event::KeyDown(ke) = e {
+            if super::chat_find::is_find_shortcut(&ke.key.logical_key, ke.modifiers) {
+                find.open.set(true);
+                return floem::event::EventPropagation::Stop;
+            }
+        }
+        floem::event::EventPropagation::Continue
+    })
 }
 
 #[cfg(test)]
@@ -3801,6 +3976,43 @@ mod tests {
 
     /// The list key changes whenever a row would draw differently, so the
     /// streamed reply and the end of loading reach the screen.
+    #[test]
+    fn history_shows_recent_chats_or_what_a_search_found() {
+        use super::history_rows;
+        use phazeai_core::{ContentHit, ConversationMetadata};
+        let meta = |id: &str, title: &str| ConversationMetadata {
+            id: id.into(),
+            title: title.into(),
+            created_at: "2026-12-14".into(),
+            updated_at: "2026-12-15".into(),
+            message_count: 4,
+            model: "m".into(),
+            project_dir: None,
+        };
+        let recent = history_rows(vec![meta("a", "Parser")], None);
+        assert_eq!(recent[0].subtitle, "4 msgs · 2026-12-15");
+        let found = history_rows(
+            vec![meta("a", "Parser")],
+            Some(vec![
+                ContentHit {
+                    meta: meta("b", "Lexer"),
+                    matches: 2,
+                    snippet: "…skips tabs…".into(),
+                },
+                ContentHit {
+                    meta: meta("c", "Lexer notes"),
+                    matches: 0,
+                    snippet: "Lexer notes".into(),
+                },
+            ]),
+        );
+        let ids: Vec<&str> = found.iter().map(|r| r.meta.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"], "a search shows only what it found");
+        assert_eq!(found[0].subtitle, "2 messages · …skips tabs…");
+        assert_eq!(found[1].subtitle, "title · Lexer notes");
+        assert!(history_rows(vec![meta("a", "x")], Some(vec![])).is_empty());
+    }
+
     #[test]
     fn row_key_changes_when_the_message_changes() {
         use super::row_key;

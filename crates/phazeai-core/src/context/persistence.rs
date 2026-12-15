@@ -35,6 +35,82 @@ pub struct SavedMessage {
     pub tool_name: Option<String>,
 }
 
+/// A conversation found by [`ConversationStore::search_content`].
+#[derive(Debug, Clone)]
+pub struct ContentHit {
+    pub meta: ConversationMetadata,
+    /// How many of its messages contain the query (0 when only the title does).
+    pub matches: usize,
+    /// One line around the first match, or the title.
+    pub snippet: String,
+}
+
+/// The query folded for matching: each char lowercased (some chars lowercase
+/// to more than one).
+fn fold(s: &str) -> Vec<char> {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Where `query` occurs in `text`, ignoring case: the byte offsets of each
+/// non-overlapping match, on char boundaries of `text`.
+pub fn find_ignore_case(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle = fold(query);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let starts: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    'outer: while i < starts.len() {
+        let mut k = 0;
+        let mut j = i;
+        while k < needle.len() {
+            let Some(&(_, c)) = starts.get(j) else {
+                break 'outer;
+            };
+            for lc in c.to_lowercase() {
+                if k >= needle.len() || lc != needle[k] {
+                    i += 1;
+                    continue 'outer;
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        let begin = starts[i].0;
+        let end = starts.get(j).map_or(text.len(), |&(b, _)| b);
+        out.push(begin..end);
+        i = j.max(i + 1);
+    }
+    out
+}
+
+/// Whether `query` occurs in `text`, ignoring case.
+pub fn contains_ignore_case(text: &str, query: &str) -> bool {
+    !find_ignore_case(text, query).is_empty()
+}
+
+/// One line of `text` around the first match of `query`: up to `context`
+/// chars on each side, line breaks shown as spaces, `…` where it was cut.
+pub fn snippet_around(text: &str, query: &str, context: usize) -> Option<String> {
+    let hit = find_ignore_case(text, query).into_iter().next()?;
+    let before: Vec<char> = text[..hit.start].chars().collect();
+    let after: Vec<char> = text[hit.end..].chars().collect();
+    let from = before.len().saturating_sub(context);
+    let to = after.len().min(context);
+    let mut out = String::new();
+    if from > 0 {
+        out.push('…');
+    }
+    out.extend(&before[from..]);
+    out.push_str(&text[hit.clone()]);
+    out.extend(&after[..to]);
+    if to < after.len() {
+        out.push('…');
+    }
+    Some(out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 /// Index of all conversations
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct ConversationIndex {
@@ -333,6 +409,46 @@ impl ConversationStore {
         Ok(())
     }
 
+    /// Search saved conversations by what was said in them (and their
+    /// titles), newest first, ignoring case. Each hit counts the messages
+    /// that match and quotes a snippet around the first match. Stops after
+    /// `limit` conversations; files that can't be read are skipped (not
+    /// quarantined: a search changes nothing).
+    pub fn search_content(&self, query: &str, limit: usize) -> Result<Vec<ContentHit>, PhazeError> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let index = self.load_index_consistent()?;
+        let mut hits = Vec::new();
+        for meta in index.conversations {
+            if hits.len() >= limit {
+                break;
+            }
+            let title_hit = contains_ignore_case(&meta.title, query);
+            let messages = Self::load_conversation_file(&self.conversation_path(&meta.id))
+                .map(|c| c.messages)
+                .unwrap_or_default();
+            let mut matching = messages
+                .iter()
+                .filter(|m| contains_ignore_case(&m.content, query));
+            let first = matching.next();
+            let matches = first.map_or(0, |_| 1 + matching.count());
+            if matches == 0 && !title_hit {
+                continue;
+            }
+            let snippet = first
+                .and_then(|m| snippet_around(&m.content, query, 40))
+                .unwrap_or_else(|| meta.title.clone());
+            hits.push(ContentHit {
+                meta,
+                matches,
+                snippet,
+            });
+        }
+        Ok(hits)
+    }
+
     /// Search conversations by title
     pub fn search(&self, query: &str) -> Result<Vec<ConversationMetadata>, PhazeError> {
         let index = self.load_index_consistent()?;
@@ -441,6 +557,89 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn finds_text_ignoring_case_on_char_boundaries() {
+        let t = "Fix the Parser; the parser FAILS on ümlaut ÜMLAUT";
+        let r = find_ignore_case(t, "parser");
+        assert_eq!(r.len(), 2);
+        assert_eq!(&t[r[0].clone()], "Parser");
+        assert_eq!(&t[r[1].clone()], "parser");
+        let u = find_ignore_case(t, "ümlaut");
+        assert_eq!(
+            u.iter().map(|r| &t[r.clone()]).collect::<Vec<_>>(),
+            ["ümlaut", "ÜMLAUT"]
+        );
+        assert!(contains_ignore_case(t, "fails on"));
+        assert!(!contains_ignore_case(t, "lexer"));
+        assert!(find_ignore_case(t, "").is_empty());
+        // Non-overlapping, left to right.
+        assert_eq!(find_ignore_case("aaaa", "aa").len(), 2);
+        // A char that lowercases to two ("İ" → "i̇") still matches whole.
+        let dotted = "İstanbul";
+        let m = find_ignore_case(dotted, "i̇stan");
+        assert_eq!(m.len(), 1);
+        assert_eq!(&dotted[m[0].clone()], "İstan");
+    }
+
+    #[test]
+    fn snippets_are_one_line_around_the_first_match() {
+        let text = "line one\nsome words before the Needle and some words after it end";
+        let s = snippet_around(text, "needle", 10).unwrap();
+        assert_eq!(s, "…efore the Needle and some …");
+        assert_eq!(snippet_around("needle", "NEEDLE", 10).unwrap(), "needle");
+        assert!(snippet_around("nothing here", "needle", 10).is_none());
+    }
+
+    #[test]
+    fn content_search_finds_what_was_said_newest_first() {
+        let temp = TempDir::new().unwrap();
+        let store = ConversationStore::with_dir(temp.path().to_path_buf()).unwrap();
+        let mut a = SavedConversation::new(
+            ConversationStore::generate_id(),
+            "Parser work".into(),
+            "model".into(),
+            None,
+            None,
+        );
+        a.add_message(SavedMessage::user("Why does the lexer drop tabs?".into()));
+        a.add_message(SavedMessage::assistant(
+            "The LEXER skips \\t; fixed in lex.rs".into(),
+        ));
+        store.save(&a).unwrap();
+        let mut b = SavedConversation::new(
+            ConversationStore::generate_id(),
+            "Lexer notes".into(),
+            "model".into(),
+            None,
+            None,
+        );
+        b.add_message(SavedMessage::user("unrelated".into()));
+        store.save(&b).unwrap();
+        let mut c = SavedConversation::new(
+            ConversationStore::generate_id(),
+            "Other".into(),
+            "model".into(),
+            None,
+            None,
+        );
+        c.add_message(SavedMessage::user("nothing to see".into()));
+        store.save(&c).unwrap();
+
+        let hits = store.search_content("lexer", 10).unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.meta.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let ha = hits.iter().find(|h| h.meta.id == a.metadata.id).unwrap();
+        assert_eq!(ha.matches, 2);
+        assert!(ha.snippet.contains("lexer drop tabs"), "{}", ha.snippet);
+        // A title-only hit has no message matches and shows the title.
+        let hb = hits.iter().find(|h| h.meta.id == b.metadata.id).unwrap();
+        assert_eq!(hb.matches, 0);
+        assert_eq!(hb.snippet, "Lexer notes");
+        assert_eq!(store.search_content("lexer", 1).unwrap().len(), 1);
+        assert!(store.search_content("   ", 10).unwrap().is_empty());
+        assert!(store.search_content("zzz", 10).unwrap().is_empty());
+    }
 
     #[test]
     fn test_generate_id() {

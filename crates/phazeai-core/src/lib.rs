@@ -50,8 +50,9 @@ pub use agent_event::{cleared_summary, AgentEvent};
 pub use checkpoint::{Checkpoints, RunChange, UndoReport};
 pub use config::Settings;
 pub use context::{
-    collect_git_info, ContextBuilder, ConversationHistory, ConversationMetadata, ConversationStore,
-    ProjectType, RepoMapGenerator, SavedConversation, SavedMessage, SystemPromptBuilder,
+    collect_git_info, ContentHit, ContextBuilder, ConversationHistory, ConversationMetadata,
+    ConversationStore, ProjectType, RepoMapGenerator, SavedConversation, SavedMessage,
+    SystemPromptBuilder,
 };
 pub use error::PhazeError;
 pub use llm::{
