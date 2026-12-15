@@ -790,6 +790,28 @@ fn stats_for_prompt(
     (lines.join("\n"), omitted)
 }
 
+/// The staged files whose changes go into the commit-message prompt (every
+/// staged file but the withheld ones), as absolute paths for the privacy
+/// audit log's "files" column.
+fn files_sent(files: &[StagedFile], omitted: &[String], repo_root: &Path) -> Vec<PathBuf> {
+    let mut sent: Vec<PathBuf> = Vec::new();
+    for f in files {
+        let withheld = f
+            .old
+            .iter()
+            .chain(std::iter::once(&f.path))
+            .any(|p| omitted.contains(p));
+        if withheld {
+            continue;
+        }
+        let path = repo_root.join(&f.path);
+        if !sent.contains(&path) {
+            sent.push(path);
+        }
+    }
+    sent
+}
+
 /// git's ` N files changed, X insertions(+), Y deletions(-)` line.
 fn diffstat_summary(files: usize, ins: u64, del: u64) -> String {
     let plural = |n: u64| if n == 1 { "" } else { "s" };
@@ -2430,6 +2452,8 @@ pub fn git_panel(state: IdeState) -> impl IntoView {
                 let _ = tx.send(Err(why.to_string()));
                 return;
             }
+            // The files whose changes the prompt carries, for the audit log.
+            let sent = files_sent(&files, &omitted, &repo_root);
             let full_diff = if omitted.is_empty() {
                 full_diff
             } else {
@@ -2470,7 +2494,12 @@ pub fn git_panel(state: IdeState) -> impl IntoView {
                     Ok(c) => c,
                     Err(e) => return Err(format!("AI commit message: {e}")),
                 };
-                crate::ai_helpers::commit_message_reply(client, &prompt).await
+                // The request's audit entry names the files in the diff.
+                phazeai_core::privacy::audit::scope(
+                    sent,
+                    crate::ai_helpers::commit_message_reply(client, &prompt),
+                )
+                .await
             });
 
             let _ = tx.send(result);
@@ -4794,8 +4823,8 @@ fn git_section(
 #[cfg(test)]
 mod ai_commit_privacy_tests {
     use super::{
-        diff_chunk_paths, diffstat_summary, filter_staged_diff, git_path_token, parse_numstat_z,
-        stats_for_prompt, StagedFile,
+        diff_chunk_paths, diffstat_summary, files_sent, filter_staged_diff, git_path_token,
+        parse_numstat_z, stats_for_prompt, StagedFile,
     };
     use phazeai_core::privacy::PrivacyPolicy;
     use std::path::Path;
@@ -4823,6 +4852,29 @@ mod ai_commit_privacy_tests {
             added,
             deleted,
         }
+    }
+
+    #[test]
+    fn the_audit_entry_names_every_file_sent_and_none_withheld() {
+        let files = vec![
+            file(None, "ws/src/main.rs", Some(3), Some(1)),
+            file(None, "ws/secrets/key.pem", Some(1), Some(0)),
+            file(
+                Some("ws/notes.txt"),
+                "ws/secrets/notes.txt",
+                Some(1),
+                Some(1),
+            ),
+            file(None, "README.md", None, None),
+        ];
+        let (_, omitted) = stats_for_prompt(&files, Path::new(REPO), &policy());
+        assert_eq!(
+            files_sent(&files, &omitted, Path::new(REPO)),
+            vec![
+                Path::new("/repo/ws/src/main.rs").to_path_buf(),
+                Path::new("/repo/README.md").to_path_buf(),
+            ]
+        );
     }
 
     #[test]

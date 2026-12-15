@@ -2,6 +2,8 @@
 
 Last updated: 2026-03-24
 
+> **Historical.** This list stopped being updated in March 2026 and is kept as a record; open boxes here are not a current to-do list. Its sidecar items are obsolete: the Python sidecar and the `phazeai-sidecar` crate were replaced by the in-process code search (`crates/phazeai-core/src/search/`). [`docs/STATUS.md`](docs/STATUS.md) is the current record.
+
 This is a practical beta-readiness backlog, not a theoretical cleanup list. It focuses on the work needed to make the IDE start reliably, feel internally consistent, and keep the AI paths usable for day-to-day work.
 
 ## Current baseline

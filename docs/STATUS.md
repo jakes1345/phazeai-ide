@@ -67,7 +67,7 @@
 - *Smallest built-in model (1.5B):* its catalog notes say it writes tool calls as plain text, so agent actions are unreliable on it. Qwen3.5 4B (added 2026-11-27) now takes 6 GB cards and 12 GB machines that used to get the 1.5B; 8 GB laptops without a usable GPU still do. The 4B and 9B have not been run through PhazeAI's agent path yet. Ollama's default moved from `llama3.2:3b` (Llama license) to `qwen3.5:9b` (Apache 2.0) on 2026-11-27; `recommend_ollama` picks `qwen3.5:4b` or `qwen3.5:2b` for smaller machines, sized from ollama.com's tag pages. Not run through Ollama here either (no GPU, and the model registry is out of reach from CI).
 - *Roots after "Open Folder":* **fixed (this PR).** The agent's file sandbox now follows the workspace like the privacy policy and code search do. Relative tool paths (`src/main.rs`, a `list_files`/`grep`/`glob` with no path) are read from the open folder, not the folder the IDE started in, and the shell starts over at the new root. Left open: a run still in progress when another folder is opened carries on in the new folder.
 
-**Claimed as shipped but absent:** the README is accurate since #29. `CONTRIBUTING.md` (~35) still names the removed `phazeai-cloud` crate and "WASM" plugins, and `ROADMAP.md` (~134) its skeleton.
+**Claimed as shipped but absent:** the README is accurate since #29. `CONTRIBUTING.md` and `ROADMAP.md` no longer name the removed `phazeai-cloud` crate as present (round 18).
 **Honestly marked as planned:** cloud tier (architecture undecided), real-time collaboration, ACP client, a native mobile app (the phone's browser drives `phazeai remote` today), plugin marketplace.
 
 ## Known problems (the first work items)
@@ -80,7 +80,7 @@
 4. **Fixed (PR #9):** Composer's "Approve all" asks before every call. Each approval card answers only the call it shows. Before, clicking Allow on a card for a read-only call that had already run approved the next write or command, unseen.
 5. **Fixed (PR #11):** `[editor] ai_completions` turns background code completion off entirely.
 6. **Fixed (PR #11):** `organize_imports_on_save`, `inlay_hints` and `code_lens` come from `config.toml`. Toggles are saved, and a save writes only the keys that changed. Organize-imports-on-save is off unless the config turns it on.
-7. **Partly fixed (PR #56):** the regex-guessed inlay hints are gone; only the server's hints are shown. **Still open:** with no language server attached, organize-imports-on-save does nothing (`organize_rust_imports`'s result is discarded, `lsp_bridge.rs` ~701).
+7. **Fixed (PR #56, round 18):** the regex-guessed inlay hints are gone; only the server's hints are shown. With no language server attached, organize-imports-on-save sorts a Rust file's first block of `use` declarations itself and writes the file back if it still holds the text it sorted (`organize_rust_imports_text`, `lsp_bridge.rs`). Multi-line declarations move whole, attributes and doc comments stay with theirs, blank-line groups are sorted apart, and the file's line endings and final newline are kept. The old sorter it replaces sorted line by line, which broke multi-line `use` blocks and dropped the final newline; the "Organize Imports" code action used it too.
 8. **Fixed (PRs #29, #31):** the README has a "Network use" section (update check, telemetry, downloads, Actions, model lists, remote MCP), and `index.html` no longer claims "no telemetry", "No data leaving your box" or egui.
 9. **Fixed in README and `index.html` (PRs #29, #31).** Leftovers in `CONTRIBUTING.md` and `ROADMAP.md`: see 15.
 
@@ -101,13 +101,13 @@
 20. **Fixed (PR #17):** project instructions take at most a quarter of the context budget (`fit_instructions`, `system_prompt.rs`).
 21. **Fixed (PR #56):** Peek Definition, Ctrl+T and inlay hints show the language server's results (every editor pane since round 17; see "Partly real").
 22. **Fixed (PRs #55, #57):** the editor takes focus when its tab becomes active and when an overlay closes; the app's shortcuts, F-keys, Vim keys, Tab-to-accept and the find box work while typing. Not driven in the real IDE: Tab accepting a real AI suggestion (needs a model), and each editing shortcut that moved into the editor (Ctrl+Shift+K, folding, Alt+Up/Down ...).
-23. `session.toml` (`SessionState`) has no test that calls production code.
+23. **Fixed (round 18):** `SessionState` is tested through its own load and save (`load_from`/`save_to`, `app.rs` `session_state_tests`): round trip, deleted files dropped, a broken or older file. The file is now written beside `session.toml` and renamed over it, so a crash mid-write keeps the old session.
 
 **P2: hygiene and packaging**
 
 13. The public repo contains personal or tool-generated content (`install.sh` cleaned in #22): `AGENTS.md` (another tool's memory, with absolute home and storage paths); home-directory paths with the author's username in `script/launch_phaze.sh`, `assets/PhazeAI.desktop` and some tests; a media path in `python/training/strip_quant_config.py`; the author's Supabase project reference in `.mcp.json` **and** hard-coded in `telemetry.rs` (scrubbing `.mcp.json` alone does not remove it); a personal hardware write-up in `HARDWARE.md`. The anon key in `telemetry.rs` is public by design, but `supabase/setup.sql` grants the anon role INSERT **and SELECT** on the raw telemetry table, so anyone holding the key can read every row and flood the table. Git history also contains the author's machine hostname in commit emails; removing that needs a history rewrite, which the rules forbid. Rotating the key or restricting the policy is an owner action.
-14. **Partly fixed (PR #22):** `install.sh`, `scripts/build-deb.sh` and `scripts/build-appimage.sh` build `phazeai-ui` (not run in CI). **Still open:** `release.yml` looks for the missing `assets/icons/phazeai-256.png`, so its AppImage embeds a 1x1 placeholder icon and its `.deb` ships no icon (the real icons are in `assets/branding/`). Changing the workflow needs the owner's approval.
-15. **Partly fixed (PR #29, README):** still stale: `BETA_AUDIT_TODO.md` (sidecar), `CONTRIBUTING.md` (cloud crate, "WASM" plugins), `ROADMAP.md` (~134, the cloud crate skeleton, plus the current-state notes listed before) and `CLAUDE.md` (its panel list still names `ai_panel`, which does not exist).
+14. **Partly fixed (PR #22):** `install.sh`, `scripts/build-deb.sh` and `scripts/build-appimage.sh` build `phazeai-ui` (not run in CI). **Partly fixed (round 18):** `assets/icons/phazeai-256.png` now exists (a link to `assets/branding/icon_256.png`), so `release.yml`'s AppImage gets the real icon. **Still open:** its `.deb` ships no icon; that needs a workflow change, which needs the owner's approval.
+15. **Fixed (PR #29 README, round 18 the rest):** `BETA_AUDIT_TODO.md` is marked historical, `CONTRIBUTING.md` no longer names the cloud crate or "WASM" plugins, `ROADMAP.md` says which parts are out of date and that the cloud crate is gone, and `CLAUDE.md` lists the panels that exist.
 16. **Fixed (PR #7):** the tab-bar panics came from signals created inside a re-running effect. A tab's unsaved flag now lives in the panel's scope (0 panics in 16 runs).
 
 *Found 2026-10-31:*
@@ -116,9 +116,9 @@
 25. **Fixed (PR #19):** keywords match at word starts, so "no explanation" no longer routes to Reasoning ("planet" still does, on purpose).
 26. **Fixed (this PR):** the MCP client answers a server's `ping` (over stdio and in an HTTP event stream) and turns down other server requests with "Method not found" instead of leaving them unanswered; a server's request id is no longer taken for the answer to one of the client's. A server that exits fails its waiting requests at once rather than after 30 s, and a request to it is not sent. A tool without a `description` is listed.
 27. **Fixed (PR #65):** Stop now ends the request. The OpenAI-compatible, Claude and Ollama stream readers read through `llm/stream_cancel.rs`, which checks every 200 ms whether the receiver is gone and then drops the response, closing the connection, so a stopped run stops generating and billing. Tested against real local sockets that keep the reply open.
-28. **Settings saves can land out of order.** Each change spawns its own save thread; `SETTINGS_WRITE_LOCK` stops overlapping writes but not reordering.
-29. **The commit-message request's audit entry lists no files**, though the request carries the staged diff.
-30. `plugin_canary_e2e` hard-codes `<workspace>/target/debug`, so it fails when `CARGO_TARGET_DIR` is set.
+28. **Fixed (round 18):** settings changes made from the UI go through one writer thread (`app/settings_writer.rs`) that saves them in the order they were made (a burst shares one load and save), and the window's close handler waits up to two seconds for it to finish.
+29. **Fixed (round 18):** the commit-message request's audit entry lists the staged files whose changes it sends (`files_sent`, `panels/git.rs`); withheld files are left out, as before.
+30. **Fixed (round 18):** `plugin_canary_e2e` takes the canary's library path from cargo's own build report, so it works with `CARGO_TARGET_DIR` or a configured target directory.
 
 *Found 2026-11-12:*
 
@@ -155,7 +155,7 @@ T=$(mktemp -d)
 env -u ANTHROPIC_API_KEY -u OPENAI_API_KEY HOME=$T XDG_CONFIG_HOME=$T/.config XDG_DATA_HOME=$T/.local/share target/debug/phazeai-ui
 ```
 
-**Where things live.** Config `~/.config/phazeai/config.toml`. GUI log `~/.config/phazeai/logs/` (daily files); TUI log `~/.config/phazeai/cli.log`; `-p` mode logs to stderr. `crash-recovery/` holds unsaved buffer contents. `XDG_CONFIG_HOME` is honoured for these **but not for `session.toml`, which is always `$HOME/.config/phazeai/session.toml`**. Downloaded models and `llama.cpp` live under `${XDG_DATA_HOME:-~/.local/share}/phazeai/`. A second root, `~/.phazeai/`, holds `conversations/`, `memory.json`, `plugins/` and `extensions/`. Per project: `<project>/.phazeai/` (`privacy.toml`, `mcp.json`, `designs/`).
+**Where things live.** Config `~/.config/phazeai/config.toml`. GUI log `~/.config/phazeai/logs/` (daily files); TUI log `~/.config/phazeai/cli.log`; `-p` mode logs to stderr. `crash-recovery/` holds unsaved buffer contents. `XDG_CONFIG_HOME` is honoured for these and for `session.toml`, which sits beside `config.toml`. Downloaded models and `llama.cpp` live under `${XDG_DATA_HOME:-~/.local/share}/phazeai/`. A second root, `~/.phazeai/`, holds `conversations/`, `memory.json`, `plugins/` and `extensions/`. Per project: `<project>/.phazeai/` (`privacy.toml`, `mcp.json`, `designs/`).
 
 **Things that bite.**
 - The IDE's workspace, file sandbox and privacy policy all start from the git root of the working directory (or the directory itself if it is not a git repo). Launching from `$HOME` makes everything below `$HOME` writable to the agent.
