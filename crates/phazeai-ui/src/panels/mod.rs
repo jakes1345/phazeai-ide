@@ -2,6 +2,7 @@ pub mod agents;
 pub mod blame;
 pub mod btw;
 pub mod chat;
+pub mod chat_find;
 pub mod chat_markdown;
 pub mod composer;
 pub mod containers;
