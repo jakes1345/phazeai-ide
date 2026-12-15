@@ -2,6 +2,7 @@ pub mod ex_command;
 mod menu;
 mod overlays;
 mod schedules;
+pub(crate) mod settings_writer;
 mod tool_root;
 use menu::menu_bar;
 use overlays::{
@@ -202,9 +203,15 @@ impl SessionState {
 
     /// Load from disk, migrate, and apply validity fixes (dead tab paths, bad index).
     fn load() -> Self {
-        let Some(dir) = dirs_next_config() else {
-            return Self::default();
-        };
+        match dirs_next_config() {
+            Some(dir) => Self::load_from(&dir),
+            None => Self::default(),
+        }
+    }
+
+    /// [`Self::load`] from `<dir>/session.toml`. A missing or unreadable file
+    /// gives the defaults; missing fields (an older file) take theirs.
+    fn load_from(dir: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(dir.join("session.toml")) else {
             return Self::default();
         };
@@ -223,13 +230,27 @@ impl SessionState {
 
     /// Synchronous write to disk. Use `save_debounced` for reactive effects.
     fn save(&self) {
-        let Some(dir) = dirs_next_config() else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(content) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(dir.join("session.toml"), content);
+        if let Some(dir) = dirs_next_config() {
+            let _ = self.save_to(&dir);
         }
+    }
+
+    /// [`Self::save`] to `<dir>/session.toml`. The file is written beside it
+    /// and renamed over it, so a crash mid-write leaves the old session, not
+    /// a cut-off file that would load as the defaults.
+    fn save_to(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // One name per write: the debounced save and the save on close can
+        // run at once.
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("session.toml.{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, content)?;
+        std::fs::rename(&tmp, dir.join("session.toml")).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 
     /// Debounced write: collapses rapid signal changes into one disk write per second.
@@ -320,26 +341,10 @@ fn provider_name_to_llm_provider(name: &str) -> Option<LlmProvider> {
     LlmProvider::from_display_name(name)
 }
 
-/// Serializes all config.toml load-mutate-save cycles. Both the editor
-/// settings effect and the provider/model effect write from background
-/// threads; without this lock concurrent writers clobber each other's fields.
+/// Serializes all config.toml load-mutate-save cycles: the ordered writer
+/// thread (`settings_writer`) and the panels that save on a button press
+/// (Search, Local AI) hold it, so no writer clobbers another's fields.
 pub static SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Change settings by loading the full Settings, mutating, and writing back
-/// (under [`SETTINGS_WRITE_LOCK`]). Everything `mutate` leaves alone is
-/// written back as it was loaded.
-pub fn save_settings(mutate: impl FnOnce(&mut Settings)) {
-    let _guard = SETTINGS_WRITE_LOCK.lock().unwrap();
-    let mut settings = Settings::load();
-    mutate(&mut settings);
-    let _ = settings.save();
-}
-
-/// Save a single editor setting by loading the full Settings, mutating, and writing back.
-/// This preserves all other settings (LLM, search, providers, etc.).
-pub fn save_editor_settings(mutate: impl FnOnce(&mut phazeai_core::config::EditorSettings)) {
-    save_settings(|settings| mutate(&mut settings.editor));
-}
 
 /// Show a toast notification that auto-dismisses after 3 seconds.
 /// Safe to call from any code that has access to `IdeState`, including from
@@ -638,7 +643,7 @@ impl IdeState {
         // in a background thread, which keeps every other setting.
         let prefs = EditorPrefs::new(&editor_cfg);
         prefs.persist(theme_signal, |edit| {
-            std::thread::spawn(move || save_editor_settings(edit));
+            settings_writer::queue(move |s| edit(&mut s.editor));
         });
 
         // ── Code search ────────────────────────────────────────────────────────
@@ -694,7 +699,7 @@ impl IdeState {
             let on = check_updates_sig.get();
             // The first run only subscribes: the value just came from the file.
             if prev.is_some() {
-                std::thread::spawn(move || save_settings(|s| s.updates.check_at_start = on));
+                settings_writer::queue(move |s| s.updates.check_at_start = on);
             }
         });
 
@@ -723,17 +728,15 @@ impl IdeState {
         create_effect(move |_| {
             let provider_name = ai_provider_sig.get();
             let model = ai_model_sig.get();
-            std::thread::spawn(move || {
-                let _guard = SETTINGS_WRITE_LOCK.lock().unwrap();
-                let mut s = Settings::load();
-                let Some(provider) = provider_name_to_llm_provider(&provider_name) else {
-                    return;
-                };
-                // Drops `[llm] base_url` when the provider changes: it is the
-                // old provider's address.
+            let Some(provider) = provider_name_to_llm_provider(&provider_name) else {
+                return;
+            };
+            // Saved in order with every other settings change (see
+            // `settings_writer`). Drops `[llm] base_url` when the provider
+            // changes: it is the old provider's address.
+            settings_writer::queue(move |s| {
                 s.set_provider(provider);
                 s.llm.model = model;
-                let _ = s.save();
             });
         });
 
@@ -4489,6 +4492,8 @@ pub fn launch_phaze_ide() {
                         // Synchronous save on close — bypasses the debounce so the
                         // final state is never lost.
                         SessionState::from_ide_state_untracked(&state).save();
+                        // Let settings changes still on their way reach the file.
+                        settings_writer::flush();
                     }
                 })
             },
@@ -4499,6 +4504,128 @@ pub fn launch_phaze_ide() {
             ),
         )
         .run();
+}
+
+#[cfg(test)]
+mod session_state_tests {
+    use super::SessionState;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "phaze-session-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn save_then_load_gives_the_same_layout() {
+        let dir = temp_dir("roundtrip");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        std::fs::write(&a, "").unwrap();
+        std::fs::write(&b, "").unwrap();
+        let saved = SessionState::from_signals(
+            vec![a.clone(), b.clone()],
+            Some(b.clone()),
+            312.0,
+            false,
+            true,
+            true,
+            true,
+            false,
+            true,
+            "Dracula".into(),
+            true,
+        );
+        saved.save_to(&dir).unwrap();
+        let loaded = SessionState::load_from(&dir);
+        assert_eq!(loaded.open_tabs, vec![a, b.clone()]);
+        assert_eq!(loaded.active_file(), Some(b));
+        assert_eq!(loaded.left_panel_width, 312.0);
+        assert!(!loaded.show_left_panel);
+        assert!(loaded.show_bottom_panel && loaded.split_editor && loaded.vim_mode);
+        assert!(loaded.zen_mode);
+        assert_eq!(loaded.theme, "Dracula");
+        assert_eq!(loaded.version, SessionState::CURRENT_VERSION);
+        // No temporary file is left beside it.
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("session"))
+            .collect();
+        assert_eq!(names, vec!["session.toml"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_files_are_dropped_and_the_active_tab_kept_in_range() {
+        let dir = temp_dir("dead-tabs");
+        let kept = dir.join("kept.rs");
+        std::fs::write(&kept, "").unwrap();
+        let gone = dir.join("gone.rs");
+        let saved = SessionState::from_signals(
+            vec![kept.clone(), gone.clone()],
+            Some(gone),
+            260.0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            "Phaze".into(),
+            false,
+        );
+        saved.save_to(&dir).unwrap();
+        let loaded = SessionState::load_from(&dir);
+        assert_eq!(loaded.open_tabs, vec![kept.clone()]);
+        assert_eq!(loaded.active_file(), Some(kept));
+
+        // Every tab gone: no active tab.
+        std::fs::remove_file(dir.join("kept.rs")).unwrap();
+        let loaded = SessionState::load_from(&dir);
+        assert!(loaded.open_tabs.is_empty());
+        assert_eq!(loaded.active_tab_index, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_or_broken_files_give_the_defaults() {
+        let dir = temp_dir("broken");
+        let fresh = SessionState::load_from(&dir);
+        assert_eq!(fresh.theme, SessionState::default().theme);
+        assert!(fresh.open_tabs.is_empty());
+
+        std::fs::write(dir.join("session.toml"), "this is = = not toml").unwrap();
+        let broken = SessionState::load_from(&dir);
+        assert_eq!(
+            broken.left_panel_width,
+            SessionState::default().left_panel_width
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_file_without_newer_fields_loads_and_is_stamped() {
+        let dir = temp_dir("old");
+        std::fs::write(
+            dir.join("session.toml"),
+            "show_bottom_panel = true\ntheme = \"Nord\"\n",
+        )
+        .unwrap();
+        let loaded = SessionState::load_from(&dir);
+        assert!(loaded.show_bottom_panel);
+        assert_eq!(loaded.theme, "Nord");
+        assert!(!loaded.zen_mode, "a field the file lacks takes its default");
+        assert_eq!(loaded.version, SessionState::CURRENT_VERSION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

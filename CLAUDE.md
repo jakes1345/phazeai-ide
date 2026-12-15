@@ -74,7 +74,7 @@ Supported providers: Anthropic Claude, OpenAI, Groq, Together.ai, OpenRouter, Ge
 
 `IdeState` (in `domain_state/mod.rs`) is a `#[derive(Clone)]` struct of `RwSignal<T>` fields shared across all panels via Floem's reactive system. No `Arc<Mutex<>>` needed — signals are `Copy` and UI-thread-only.
 
-Panels: `editor`, `chat`, `explorer`, `git`, `terminal`, `search`, `settings`, `design`, `ai_panel`.
+Panels (`panels/`): `editor`, `chat` (with `chat_find`, `chat_markdown`), `composer`, `explorer`, `git`, `blame`, `diff_review`, `terminal`, `search`, `settings` (with `search_settings`, `local_ai`, `privacy`), `design`, `agents`, `btw`, `extensions`, `run_debug`, `remote`, `containers`, `github_actions`, `makefile`.
 
 Key files:
 - `domain_state/mod.rs` — `IdeState` decomposition (`WorkbenchState`, `EditorState`, `AiState`, `ProjectState`)

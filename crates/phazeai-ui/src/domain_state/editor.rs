@@ -634,7 +634,7 @@ mod tests {
         assert!(saved.organize_imports_on_save, "organize imports stays on");
     }
 
-    /// Run [`EditorPrefs::persist`] with a stand-in for `save_editor_settings`
+    /// Run [`EditorPrefs::persist`] with a stand-in for the settings writer
     /// that applies each edit to `file` and counts it in `saves`.
     fn persist_to(
         prefs: EditorPrefs,

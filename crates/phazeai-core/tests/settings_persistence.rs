@@ -2,7 +2,7 @@
 //!
 //! The IDE and the CLI keep their settings in `<config dir>/phazeai/config.toml`
 //! and change one by loading the whole file, changing it and saving it again
-//! (`save_editor_settings` in the UI's app.rs). These tests call exactly those
+//! (`settings_writer` in the UI's app/). These tests call exactly those
 //! functions; only the config directory differs from a user's machine. Linux
 //! takes it from `XDG_CONFIG_HOME` and macOS from `HOME`, so each test points
 //! both at a fresh temp directory. The environment is process-wide, which is
@@ -131,7 +131,7 @@ fn first_save_creates_the_config_and_load_reads_every_change_back() {
 
 #[test]
 fn load_change_save_keeps_every_other_setting() {
-    // How the IDE changes one setting (save_editor_settings in app.rs).
+    // How the IDE changes one setting (the UI's `settings_writer`).
     let _home = ConfigHome::new();
     customised().save().expect("first save");
 

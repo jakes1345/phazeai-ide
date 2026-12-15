@@ -26,38 +26,79 @@ fn debug_log(hypothesis_id: &str, location: &str, message: &str, data: serde_jso
 
 /// Locate (or build) the canary `cdylib`. Returns the path to the shared
 /// object on the current platform.
+///
+/// The path comes from cargo's own build report (`--message-format=json`),
+/// so it is right wherever the target directory is: `CARGO_TARGET_DIR`,
+/// `build.target-dir` in a cargo config, or the workspace's `target/`.
 fn build_and_locate_canary() -> PathBuf {
-    // Build with the same profile this test runs under (debug by default).
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "-p", "phazeai-plugin-canary", "--quiet"])
-        .status()
+    let output = Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "-p",
+            "phazeai-plugin-canary",
+            "--quiet",
+            "--message-format=json",
+        ])
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .expect("spawning cargo build for canary must succeed");
-    assert!(status.success(), "canary build failed");
+    assert!(output.status.success(), "canary build failed");
 
-    // `target/<profile>/<libname>` — we discover the target dir via CARGO_MANIFEST_DIR.
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target = manifest
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .join("target")
-        .join("debug");
-
-    let lib_name = if cfg!(target_os = "windows") {
-        "phazeai_plugin_canary.dll"
-    } else if cfg!(target_os = "macos") {
-        "libphazeai_plugin_canary.dylib"
-    } else {
-        "libphazeai_plugin_canary.so"
-    };
-
-    let candidate = target.join(lib_name);
+    let lib = canary_cdylib_from_build_report(&String::from_utf8_lossy(&output.stdout))
+        .expect("cargo's build report names the canary's cdylib");
     assert!(
-        candidate.exists(),
-        "expected cdylib at {} — build output layout changed?",
-        candidate.display()
+        lib.exists(),
+        "cargo reported the cdylib at {}, but there is no file there",
+        lib.display()
     );
-    candidate
+    lib
+}
+
+/// The canary's shared library, from the `compiler-artifact` message cargo
+/// prints for the `phazeai_plugin_canary` cdylib target.
+fn canary_cdylib_from_build_report(report: &str) -> Option<PathBuf> {
+    report
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|msg| msg["reason"] == "compiler-artifact")
+        .filter(|msg| msg["target"]["name"] == "phazeai_plugin_canary")
+        .filter(|msg| {
+            msg["target"]["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|k| k == "cdylib"))
+        })
+        .flat_map(|msg| {
+            msg["filenames"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|f| f.as_str().map(PathBuf::from))
+                .collect::<Vec<_>>()
+        })
+        .find(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.ends_with(".so") || name.ends_with(".dylib") || name.ends_with(".dll")
+        })
+}
+
+#[test]
+fn build_report_parsing_finds_the_cdylib_in_any_target_dir() {
+    let report = concat!(
+        r#"{"reason":"compiler-artifact","target":{"name":"serde","kind":["lib"]},"filenames":["/x/libserde.rlib"]}"#,
+        "\n",
+        r#"{"reason":"compiler-artifact","target":{"name":"phazeai_plugin_canary","kind":["cdylib","rlib"]},"filenames":["/custom/target/debug/libphazeai_plugin_canary.rlib","/custom/target/debug/libphazeai_plugin_canary.so"]}"#,
+        "\n",
+        r#"{"reason":"build-finished","success":true}"#,
+        "\n"
+    );
+    assert_eq!(
+        canary_cdylib_from_build_report(report),
+        Some(PathBuf::from(
+            "/custom/target/debug/libphazeai_plugin_canary.so"
+        ))
+    );
+    assert_eq!(canary_cdylib_from_build_report("not json\n"), None);
 }
 
 /// Stage a plugin directory with the exact names `ExtensionManager` looks for:

@@ -726,8 +726,11 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
                                             Err(e) => tracing::debug!(target: "phazeai_ui::lsp", "organize imports error: {e}")}
                                     });
                                 } else {
-                                    // Fallback: sort Rust imports locally
-                                    let _ = organize_rust_imports(&path);
+                                    // No language server: sort the Rust `use` block
+                                    // locally. The file watcher shows the result.
+                                    if let Err(e) = organize_rust_imports_on_disk(&path) {
+                                        tracing::warn!(target: "phazeai_ui::lsp", "organize imports of {} not applied: {e}", path.display());
+                                    }
                                 }
                             }
                             Some(LspCommand::RequestInlayHints { path, start_line, end_line }) => {
@@ -1159,52 +1162,214 @@ fn generate_code_actions(path: &PathBuf, line: u32, col: u32) -> Vec<CodeAction>
 /// Returns `Some(vec![(path, new_content)])` if the file changed, else `None`.
 fn organize_rust_imports(path: &PathBuf) -> Option<Vec<(PathBuf, String)>> {
     let content = std::fs::read_to_string(path).ok()?;
+    let new_content = organize_rust_imports_text(&content)?;
+    Some(vec![(path.clone(), new_content)])
+}
+
+/// Organize imports in a Rust file when no language server can: sort the
+/// first run of `use` declarations and write the file back, but only if it
+/// still holds the text that was sorted (a formatter may have run since).
+fn organize_rust_imports_on_disk(path: &std::path::Path) -> Result<bool, String> {
+    if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return Ok(false);
+    }
+    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let Some(new_content) = organize_rust_imports_text(&content) else {
+        return Ok(false);
+    };
+    let now = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if now != content {
+        return Ok(false);
+    }
+    std::fs::write(path, new_content).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Does this (trimmed) line start a `use` declaration, with or without a
+/// visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(in path)`)?
+fn starts_use_decl(trimmed: &str) -> bool {
+    use_decl_path(trimmed).is_some()
+}
+
+/// The text after `use` when this (trimmed) line starts a `use` declaration.
+fn use_decl_path(trimmed: &str) -> Option<&str> {
+    let mut rest = trimmed;
+    if let Some(after) = rest.strip_prefix("pub") {
+        let after_vis = if let Some(inner) = after.strip_prefix('(') {
+            &inner[inner.find(')')? + 1..]
+        } else {
+            after
+        };
+        if !after_vis.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest = after_vis.trim_start();
+    }
+    let path = rest.strip_prefix("use")?;
+    path.starts_with(char::is_whitespace)
+        .then(|| path.trim_start())
+}
+
+/// Sort and deduplicate the first block of top-level `use` declarations in
+/// Rust source text. Returns the new text, or `None` when nothing changes.
+///
+/// - A declaration may span several lines (`use a::{\n b,\n c,\n};`); it is
+///   moved as a whole.
+/// - Single-line attributes (`#[cfg(test)]`) and doc comments directly above a
+///   declaration stay attached to it.
+/// - Blank lines split the block into groups that are sorted on their own,
+///   the way rustfmt keeps groups apart; the blank lines stay where they are.
+/// - The block ends at the first line that is not part of a declaration (a
+///   comment, an item, a macro), so nothing else in the file moves.
+/// - Line endings (`\n` or `\r\n`) and the final newline are kept.
+fn organize_rust_imports_text(content: &str) -> Option<String> {
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let lines: Vec<&str> = content.lines().collect();
 
-    // Find the contiguous block of `use` statements at the top (after attributes / comments)
-    let mut use_start: Option<usize> = None;
-    let mut use_end = 0usize;
-    for (i, l) in lines.iter().enumerate() {
-        let trimmed = l.trim();
-        if trimmed.starts_with("use ") {
-            if use_start.is_none() {
-                use_start = Some(i);
+    // Where the block starts: the first `use` line, or the run of attribute
+    // lines directly above it.
+    let first_use = lines.iter().position(|l| {
+        // Only top-level declarations: no indentation.
+        !l.starts_with(char::is_whitespace) && starts_use_decl(l.trim())
+    })?;
+    let mut start = first_use;
+    while start > 0 && is_attr_line(lines[start - 1]) {
+        start -= 1;
+    }
+
+    // Parse the block into groups of statements; each statement is its lines.
+    // `layout` keeps the blank lines between groups exactly as they were.
+    enum Part {
+        Group(Vec<Vec<String>>),
+        Blank,
+    }
+    let mut layout: Vec<Part> = Vec::new();
+    let mut group: Vec<Vec<String>> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut i = start;
+    let mut end = start; // one past the last line of the block
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !pending.is_empty() {
+                break; // attributes followed by a blank line: not ours
             }
-            use_end = i;
-        } else if use_start.is_some()
-            && !trimmed.is_empty()
-            && !trimmed.starts_with("//")
-            && !trimmed.starts_with("/*")
-            && !trimmed.starts_with('#')
-        {
+            // A blank line only belongs to the block if a declaration follows;
+            // decided when the next statement is taken.
+            let mut j = i;
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1;
+            }
+            let mut k = j;
+            while k < lines.len() && is_attr_line(lines[k]) {
+                k += 1;
+            }
+            let next_is_use = k < lines.len()
+                && !lines[k].starts_with(char::is_whitespace)
+                && starts_use_decl(lines[k].trim());
+            if !next_is_use {
+                break;
+            }
+            if !group.is_empty() {
+                layout.push(Part::Group(std::mem::take(&mut group)));
+            }
+            for _ in i..j {
+                layout.push(Part::Blank);
+            }
+            i = j;
+            continue;
+        }
+        if is_attr_line(line) {
+            pending.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) || !starts_use_decl(trimmed) {
             break;
+        }
+        // A declaration: read until its `;` at brace depth 0.
+        let mut stmt = std::mem::take(&mut pending);
+        let mut depth: i32 = 0;
+        let mut closed = false;
+        while i < lines.len() {
+            let l = lines[i];
+            stmt.push(l.to_string());
+            i += 1;
+            let code = l.split("//").next().unwrap_or("");
+            for ch in code.chars() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth <= 0 && code.trim_end().ends_with(';') {
+                closed = true;
+                break;
+            }
+        }
+        if !closed {
+            return None; // unfinished declaration: leave the file alone
+        }
+        group.push(stmt);
+        end = i;
+    }
+    if !group.is_empty() {
+        layout.push(Part::Group(group));
+    }
+
+    // Sort each group by the path it imports (attributes and visibility
+    // aside, so `pub use b` sorts after `use a`), then drop exact duplicates.
+    let key = |stmt: &Vec<String>| -> (String, String) {
+        let text = stmt
+            .iter()
+            .filter(|l| !is_attr_line(l))
+            .map(|l| l.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let path = use_decl_path(&text).unwrap_or(&text).to_string();
+        (path, text)
+    };
+    let mut out_block: Vec<String> = Vec::new();
+    for part in layout {
+        match part {
+            Part::Blank => out_block.push(String::new()),
+            Part::Group(mut stmts) => {
+                stmts.sort_by_key(|s| key(s));
+                stmts.dedup();
+                for s in stmts {
+                    out_block.extend(s);
+                }
+            }
         }
     }
 
-    let start = use_start?;
-    let mut use_lines: Vec<String> = lines[start..=use_end]
-        .iter()
-        .map(|l| l.to_string())
-        .collect();
-
-    let original = use_lines.clone();
-    use_lines.sort();
-    use_lines.dedup();
-
-    if use_lines == original {
-        return None; // already sorted
+    let old_block: Vec<String> = lines[start..end].iter().map(|s| s.to_string()).collect();
+    if out_block == old_block {
+        return None;
     }
+    let mut out: Vec<String> = lines[..start].iter().map(|s| s.to_string()).collect();
+    out.extend(out_block);
+    out.extend(lines[end..].iter().map(|s| s.to_string()));
+    let mut text = out.join(newline);
+    if content.ends_with('\n') {
+        text.push_str(newline);
+    }
+    Some(text)
+}
 
-    let mut new_lines = lines[..start]
-        .to_vec()
-        .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
-    new_lines.extend(use_lines);
-    new_lines.extend(lines[use_end + 1..].iter().map(|s| s.to_string()));
-    let new_content = new_lines.join("\n");
-
-    Some(vec![(path.clone(), new_content)])
+/// A whole-line outer attribute (`#[cfg(test)]`) or doc comment (`///`),
+/// which belongs to the declaration below it.
+fn is_attr_line(line: &str) -> bool {
+    let t = line.trim();
+    !line.starts_with(char::is_whitespace)
+        && ((t.starts_with("#[") && t.ends_with(']'))
+            || (t.starts_with("///") && !t.starts_with("////")))
 }
 
 /// Replace all whole-word occurrences of `old` with `new_name` in `text`.
@@ -1724,5 +1889,130 @@ mod per_file_tests {
         let kept: Vec<PathBuf> = map.keys().cloned().collect();
         remember(&mut map, kept[0].clone(), vec![]);
         assert_eq!(map.len(), PER_FILE_CAP);
+    }
+}
+
+#[cfg(test)]
+mod organize_imports_tests {
+    use super::{
+        organize_rust_imports_on_disk, organize_rust_imports_text, starts_use_decl, use_decl_path,
+    };
+
+    #[test]
+    fn sorts_and_dedups_single_line_uses_keeping_the_final_newline() {
+        let src = "use std::io;\nuse std::fs;\nuse std::io;\n\nfn main() {}\n";
+        let out = organize_rust_imports_text(src).unwrap();
+        assert_eq!(out, "use std::fs;\nuse std::io;\n\nfn main() {}\n");
+    }
+
+    #[test]
+    fn already_sorted_is_left_alone() {
+        assert_eq!(
+            organize_rust_imports_text("use a::b;\nuse c::d;\n\nfn f() {}\n"),
+            None
+        );
+        assert_eq!(organize_rust_imports_text("fn f() {}\n"), None);
+    }
+
+    #[test]
+    fn multi_line_declarations_move_as_a_whole() {
+        let src = "use std::{\n    fs,\n    io,\n};\nuse anyhow::Result;\n\nfn f() {}\n";
+        let out = organize_rust_imports_text(src).unwrap();
+        assert_eq!(
+            out,
+            "use anyhow::Result;\nuse std::{\n    fs,\n    io,\n};\n\nfn f() {}\n"
+        );
+    }
+
+    #[test]
+    fn attributes_and_docs_stay_with_their_declaration() {
+        let src = "use zeta::Z;\n#[cfg(test)]\nuse alpha::A;\n/// Re-exported.\npub use beta::B;\n\nfn f() {}\n";
+        let out = organize_rust_imports_text(src).unwrap();
+        assert_eq!(
+            out,
+            "#[cfg(test)]\nuse alpha::A;\n/// Re-exported.\npub use beta::B;\nuse zeta::Z;\n\nfn f() {}\n"
+        );
+    }
+
+    #[test]
+    fn blank_line_groups_are_sorted_separately() {
+        let src = "use std::io;\nuse std::fs;\n\nuse crate::b;\nuse crate::a;\n\nfn f() {}\n";
+        let out = organize_rust_imports_text(src).unwrap();
+        assert_eq!(
+            out,
+            "use std::fs;\nuse std::io;\n\nuse crate::a;\nuse crate::b;\n\nfn f() {}\n"
+        );
+    }
+
+    #[test]
+    fn stops_at_the_first_line_that_is_not_a_declaration() {
+        // The comment ends the block; the `use` lines after it are not moved
+        // above it, and the struct's derive stays on the struct.
+        let src =
+            "use b::B;\nuse a::A;\n// helpers\nuse d::D;\nuse c::C;\n#[derive(Debug)]\nstruct S;\n";
+        let out = organize_rust_imports_text(src).unwrap();
+        assert_eq!(
+            out,
+            "use a::A;\nuse b::B;\n// helpers\nuse d::D;\nuse c::C;\n#[derive(Debug)]\nstruct S;\n"
+        );
+    }
+
+    #[test]
+    fn indented_uses_and_inner_attributes_are_not_touched() {
+        let src = "#![allow(dead_code)]\nfn f() {\n    use b::B;\n    use a::A;\n}\n";
+        assert_eq!(organize_rust_imports_text(src), None);
+    }
+
+    #[test]
+    fn keeps_crlf_line_endings() {
+        let src = "use b::B;\r\nuse a::A;\r\n\r\nfn f() {}\r\n";
+        let out = organize_rust_imports_text(src).unwrap();
+        assert_eq!(out, "use a::A;\r\nuse b::B;\r\n\r\nfn f() {}\r\n");
+    }
+
+    #[test]
+    fn unfinished_declaration_leaves_the_file_alone() {
+        assert_eq!(
+            organize_rust_imports_text("use b::B;\nuse a::{\n    x,\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn recognises_visibility_forms() {
+        assert!(starts_use_decl("use a::b;"));
+        assert!(starts_use_decl("pub use a::b;"));
+        assert!(starts_use_decl("pub(crate) use a::b;"));
+        assert!(starts_use_decl("pub(in crate::x) use a::b;"));
+        assert!(!starts_use_decl("user_id();"));
+        assert!(!starts_use_decl("pub fn f() {}"));
+        assert!(!starts_use_decl("public use"));
+        assert_eq!(
+            use_decl_path("pub(in crate::user) use x::Y;"),
+            Some("x::Y;")
+        );
+    }
+
+    #[test]
+    fn on_disk_writes_rust_files_only() {
+        let dir = std::env::temp_dir().join(format!("phaze-organize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rs = dir.join("lib.rs");
+        std::fs::write(&rs, "use b::B;\nuse a::A;\n").unwrap();
+        assert_eq!(organize_rust_imports_on_disk(&rs), Ok(true));
+        assert_eq!(
+            std::fs::read_to_string(&rs).unwrap(),
+            "use a::A;\nuse b::B;\n"
+        );
+        // Second run: nothing to do.
+        assert_eq!(organize_rust_imports_on_disk(&rs), Ok(false));
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, "use b::B;\nuse a::A;\n").unwrap();
+        assert_eq!(organize_rust_imports_on_disk(&txt), Ok(false));
+        assert_eq!(
+            std::fs::read_to_string(&txt).unwrap(),
+            "use b::B;\nuse a::A;\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

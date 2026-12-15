@@ -2,7 +2,9 @@
 
 This is the honest version. Every item is grounded in the current codebase. Nothing is aspirational padding.
 
-**Current state:** pre-beta. CI is green (fmt/clippy/test/tier2 GUI), core paths work end-to-end, but there are focus-correctness bugs, UX gaps, and architecture debt that block daily-driver use.
+> **Written March 2026; parts are out of date.** [`docs/STATUS.md`](docs/STATUS.md) is the current record of what works. Since this was written: `ai_panel.rs` is gone (one chat surface, `panels/chat.rs`), Stop ends a running chat request (STATUS item 27), the Python sidecar became the in-process code search, and the `phazeai-cloud` crate was removed (no backend exists).
+
+**Current state (March 2026):** pre-beta. CI is green (fmt/clippy/test/tier2 GUI), core paths work end-to-end, but there are focus-correctness bugs, UX gaps, and architecture debt that block daily-driver use.
 
 ---
 
@@ -131,7 +133,7 @@ This is the most important architectural decision. Three options:
 | **Supabase** | Postgres, RLS, auth, realtime all included | Vendor lock-in, self-host complexity |
 | **Self-hosted Postgres + Stripe** | Full control, battle-tested | Ops burden, infra cost |
 
-**Recommendation:** Supabase for getting started (auth + RLS + Postgres + storage in one), with a self-host escape hatch. The `phazeai-cloud` crate skeleton already has the auth token/keyring wiring — build the backend behind it.
+**Recommendation:** Supabase for getting started (auth + RLS + Postgres + storage in one), with a self-host escape hatch. The `phazeai-cloud` client crate was removed because no backend existed; it is in git history if the backend gets built.
 
 **Phase 3.1 scope:**
 - Auth: magic link or GitHub OAuth via Supabase Auth
