@@ -574,12 +574,9 @@ impl IdeState {
                 if let Some(path) = open_file.get() {
                     let _ = lsp_tx.send(LspCommand::RequestDocumentSymbols { path: path.clone() });
                     let _ = lsp_tx.send(LspCommand::RequestFoldingRanges { path: path.clone() });
-                    let _ = lsp_tx.send(LspCommand::RequestCodeLens { path: path.clone() });
-                    let _ = lsp_tx.send(LspCommand::RequestInlayHints {
-                        path,
-                        start_line: 0,
-                        end_line: 2000,
-                    });
+                    for cmd in lens_and_hint_requests(path) {
+                        let _ = lsp_tx.send(cmd);
+                    }
                 }
             });
         }
@@ -3455,6 +3452,34 @@ pub(crate) fn close_topmost_overlay(state: &IdeState) -> bool {
     false
 }
 
+/// Ask the language server for the code lenses and inlay hints of the file a
+/// pane has open, now and whenever it opens another. Results are kept per
+/// file, so each pane shows its own.
+fn request_lens_and_hints(
+    lsp_cmd: tokio::sync::mpsc::UnboundedSender<LspCommand>,
+    pane_file: RwSignal<Option<PathBuf>>,
+) {
+    create_effect(move |_| {
+        if let Some(path) = pane_file.get() {
+            for cmd in lens_and_hint_requests(path) {
+                let _ = lsp_cmd.send(cmd);
+            }
+        }
+    });
+}
+
+/// The requests that fetch a file's code lenses and inlay hints.
+fn lens_and_hint_requests(path: PathBuf) -> [LspCommand; 2] {
+    [
+        LspCommand::RequestCodeLens { path: path.clone() },
+        LspCommand::RequestInlayHints {
+            path,
+            start_line: 0,
+            end_line: 2000,
+        },
+    ]
+}
+
 fn ide_root(state: IdeState) -> impl IntoView {
     // Keep the AI privacy policy in sync with the workspace root.
     crate::panels::privacy::install(&state);
@@ -3462,6 +3487,11 @@ fn ide_root(state: IdeState) -> impl IntoView {
     tool_root::install(state.project.workspace_root);
     // Run the project's scheduled agent tasks while the IDE is open.
     schedules::install(&state);
+    // The split panes ask for their own file's code lenses and inlay hints
+    // (the main pane's are asked for with its other file-open requests).
+    for pane_file in [state.editor.split_open_file, state.editor.split_down_file] {
+        request_lens_and_hints(state.project.lsp_cmd.clone(), pane_file);
+    }
 
     // ── Inline completions ───────────────────────────────────────────────────
     // Each editor asks `phazeai_core::fim` after a typing pause and shows the
@@ -3605,13 +3635,14 @@ fn ide_root(state: IdeState) -> impl IntoView {
         create_rw_signal(0u64),                     // save_no_format_nonce
         create_rw_signal(0u64),                     // fold_all_nonce
         create_rw_signal(0u64),                     // unfold_all_nonce
-        create_rw_signal(vec![]),                   // code_lens_sig
-        // The editor settings are the same signals as the main pane's, so
-        // one setting governs every pane.
+        // Lenses and hints are kept per file, so this pane shows its own
+        // file's; the editor settings are the main pane's, so one setting
+        // governs every pane.
+        state.editor.code_lens,
         state.editor.code_lens_visible,
         state.editor.organize_imports_on_save,
         state.editor.format_on_save,
-        create_rw_signal(vec![]), // inlay_hints_sig
+        state.editor.inlay_hints_sig,
         state.editor.inlay_hints_toggle,
         state.editor.minimap_visible,
         create_rw_signal(0u64), // close_active_tab_nonce (split: no-op)
@@ -3935,12 +3966,12 @@ fn ide_root(state: IdeState) -> impl IntoView {
         create_rw_signal(0u64),                     // save_no_format_nonce
         create_rw_signal(0u64),                     // fold_all_nonce
         create_rw_signal(0u64),                     // unfold_all_nonce
-        create_rw_signal(vec![]),                   // code_lens_sig
-        // Shared with the main pane, like the split pane's.
+        // Per file, shared with the other panes, like the split pane's.
+        state.editor.code_lens,
         state.editor.code_lens_visible,
         state.editor.organize_imports_on_save,
         state.editor.format_on_save,
-        create_rw_signal(vec![]), // inlay_hints_sig
+        state.editor.inlay_hints_sig,
         state.editor.inlay_hints_toggle,
         state.editor.minimap_visible,
         create_rw_signal(0u64), // close_active_tab_nonce (split: no-op)
@@ -5478,4 +5509,43 @@ pub(crate) fn handle_ide_key(state: &IdeState, key: &Key, modifiers: &Modifiers)
         }
     }
     false
+}
+
+#[cfg(test)]
+mod split_pane_hint_tests {
+    use super::{request_lens_and_hints, LspCommand};
+    use floem::reactive::{create_rw_signal, SignalUpdate};
+    use std::path::PathBuf;
+
+    fn asked_for(rx: &mut tokio::sync::mpsc::UnboundedReceiver<LspCommand>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            out.push(match cmd {
+                LspCommand::RequestCodeLens { path } => format!("lens {}", path.display()),
+                LspCommand::RequestInlayHints { path, .. } => {
+                    format!("hints {}", path.display())
+                }
+                other => format!("{other:?}"),
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn a_split_pane_asks_for_its_own_files_lenses_and_hints() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pane_file = create_rw_signal(None::<PathBuf>);
+        request_lens_and_hints(tx, pane_file);
+        assert!(asked_for(&mut rx).is_empty(), "no file, no request");
+        pane_file.set(Some(PathBuf::from("/p/src/parse.rs")));
+        assert_eq!(
+            asked_for(&mut rx),
+            ["lens /p/src/parse.rs", "hints /p/src/parse.rs"]
+        );
+        pane_file.set(Some(PathBuf::from("/p/src/main.rs")));
+        assert_eq!(
+            asked_for(&mut rx),
+            ["lens /p/src/main.rs", "hints /p/src/main.rs"]
+        );
+    }
 }

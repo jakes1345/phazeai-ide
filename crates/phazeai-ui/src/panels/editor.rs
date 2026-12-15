@@ -1417,11 +1417,12 @@ pub fn editor_panel(
     save_no_format_nonce: RwSignal<u64>,
     fold_all_nonce: RwSignal<u64>,
     unfold_all_nonce: RwSignal<u64>,
-    code_lens_sig: RwSignal<Vec<crate::lsp_bridge::CodeLensEntry>>,
+    // Per file: this pane shows the lenses and hints of the file it has open.
+    code_lens_sig: RwSignal<crate::lsp_bridge::PerFile<crate::lsp_bridge::CodeLensEntry>>,
     code_lens_visible: RwSignal<bool>,
     organize_imports_on_save: RwSignal<bool>,
     format_on_save: RwSignal<bool>,
-    inlay_hints: RwSignal<Vec<crate::lsp_bridge::InlayHintEntry>>,
+    inlay_hints: RwSignal<crate::lsp_bridge::PerFile<crate::lsp_bridge::InlayHintEntry>>,
     inlay_hints_toggle: RwSignal<bool>,
     minimap_visible: RwSignal<bool>,
     close_active_tab_nonce: RwSignal<u64>,
@@ -5857,7 +5858,9 @@ pub fn editor_panel(
                 if !code_lens_visible.get() {
                     return vec![];
                 }
-                code_lens_sig.get()
+                floem::reactive::SignalWith::with(&code_lens_sig, |m| {
+                    crate::lsp_bridge::for_file(m, open_file.get().as_deref())
+                })
             },
             |entry| entry.line,
             move |entry| {
@@ -5880,7 +5883,10 @@ pub fn editor_panel(
             },
         )
         .style(move |s| {
-            let visible = code_lens_visible.get() && !code_lens_sig.get().is_empty();
+            let visible = code_lens_visible.get()
+                && floem::reactive::SignalWith::with(&code_lens_sig, |m| {
+                    !crate::lsp_bridge::for_file(m, open_file.get().as_deref()).is_empty()
+                });
             let p = theme.get().palette;
             s.flex_row()
                 .flex_wrap(floem::style::FlexWrap::Wrap)
@@ -5903,11 +5909,12 @@ pub fn editor_panel(
                     .get()
                     .map(|(_, l, _)| l.saturating_sub(1))
                     .unwrap_or(0);
-                inlay_hints
-                    .get()
-                    .into_iter()
-                    .filter(|h| h.line == cur_line)
-                    .collect::<Vec<_>>()
+                floem::reactive::SignalWith::with(&inlay_hints, |m| {
+                    crate::lsp_bridge::for_file(m, open_file.get().as_deref())
+                })
+                .into_iter()
+                .filter(|h| h.line == cur_line)
+                .collect::<Vec<_>>()
             },
             |h| format!("{}{}{}", h.line, h.col, h.label),
             move |h| {
@@ -5928,7 +5935,11 @@ pub fn editor_panel(
                     .get()
                     .map(|(_, l, _)| l.saturating_sub(1))
                     .unwrap_or(0);
-                inlay_hints.get().iter().any(|h| h.line == cur_line)
+                floem::reactive::SignalWith::with(&inlay_hints, |m| {
+                    crate::lsp_bridge::for_file(m, open_file.get().as_deref())
+                })
+                .iter()
+                .any(|h| h.line == cur_line)
             };
             let p = theme.get().palette;
             s.flex_row()

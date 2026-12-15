@@ -85,6 +85,30 @@ pub struct InlayHintEntry {
     pub label: String,
 }
 
+/// Per-file results (inlay hints, code lenses): each editor pane shows the
+/// entries of the file it has open, so a split pane and the main pane never
+/// show each other's.
+pub type PerFile<T> = HashMap<PathBuf, Vec<T>>;
+
+/// The most files whose hints or lenses are kept at once.
+const PER_FILE_CAP: usize = 128;
+
+/// Store `entries` as `path`'s (replacing its old ones), keeping at most
+/// [`PER_FILE_CAP`] files.
+pub fn remember<T>(map: &mut PerFile<T>, path: PathBuf, entries: Vec<T>) {
+    if map.len() >= PER_FILE_CAP && !map.contains_key(&path) {
+        if let Some(old) = map.keys().next().cloned() {
+            map.remove(&old);
+        }
+    }
+    map.insert(path, entries);
+}
+
+/// The entries for `file` (none when no file is open or none arrived yet).
+pub fn for_file<T: Clone>(map: &PerFile<T>, file: Option<&std::path::Path>) -> Vec<T> {
+    file.and_then(|f| map.get(f)).cloned().unwrap_or_default()
+}
+
 /// A code lens entry attached to a specific line.
 #[derive(Debug, Clone)]
 pub struct CodeLensEntry {
@@ -194,9 +218,9 @@ pub struct LspBridgeSignals {
     pub workspace_symbols: RwSignal<Vec<SymbolEntry>>,
     pub lsp_progress: RwSignal<Option<String>>,
     pub peek_def_lines: RwSignal<Vec<String>>,
-    pub code_lens: RwSignal<Vec<CodeLensEntry>>,
+    pub code_lens: RwSignal<PerFile<CodeLensEntry>>,
     pub folding_ranges: RwSignal<Vec<(u32, u32)>>,
-    pub inlay_hints: RwSignal<Vec<InlayHintEntry>>,
+    pub inlay_hints: RwSignal<PerFile<InlayHintEntry>>,
 }
 
 // ── Bridge entry point ────────────────────────────────────────────────────────
@@ -232,11 +256,12 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
     // Peek definition lines: bridge → Floem
     let (peek_tx, peek_rx) = std::sync::mpsc::sync_channel::<Vec<String>>(4);
     // Code lens entries: bridge → Floem
-    let (code_lens_tx, code_lens_rx) = std::sync::mpsc::sync_channel::<Vec<CodeLensEntry>>(4);
+    let (code_lens_tx, code_lens_rx) =
+        std::sync::mpsc::sync_channel::<(PathBuf, Vec<CodeLensEntry>)>(4);
     // Folding ranges: bridge → Floem (start_line, end_line pairs, 0-based)
     let (fold_ranges_tx, fold_ranges_rx) = std::sync::mpsc::sync_channel::<Vec<(u32, u32)>>(4);
     // Inlay hints: bridge → Floem
-    let (inlay_tx, inlay_rx) = std::sync::mpsc::sync_channel::<Vec<InlayHintEntry>>(4);
+    let (inlay_tx, inlay_rx) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<InlayHintEntry>)>(4);
 
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -594,7 +619,7 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
                                         let _client_opt = client_opt;
                                         code_lens_from_file(&path2)
                                     };
-                                    let _ = code_lens_tx2.try_send(entries);
+                                    let _ = code_lens_tx2.try_send((path2, entries));
                                 });
                             }
                             Some(LspCommand::RequestWorkspaceSymbols { query }) => {
@@ -735,7 +760,7 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
                                         }
                                     }
                                     // Sent even when empty, so old hints go.
-                                    let _ = inlay_tx2.try_send(entries);
+                                    let _ = inlay_tx2.try_send((path2, entries));
                                 });
                             }
                             Some(LspCommand::Shutdown) | None => break}
@@ -876,9 +901,9 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
     let ws_syms_sig: RwSignal<Vec<SymbolEntry>> = create_rw_signal(vec![]);
     let lsp_progress_sig: RwSignal<Option<String>> = create_rw_signal(None);
     let peek_def_lines_sig: RwSignal<Vec<String>> = create_rw_signal(vec![]);
-    let code_lens_sig: RwSignal<Vec<CodeLensEntry>> = create_rw_signal(vec![]);
+    let code_lens_sig: RwSignal<PerFile<CodeLensEntry>> = create_rw_signal(HashMap::new());
     let folding_ranges_sig: RwSignal<Vec<(u32, u32)>> = create_rw_signal(vec![]);
-    let inlay_hints_sig: RwSignal<Vec<InlayHintEntry>> = create_rw_signal(vec![]);
+    let inlay_hints_sig: RwSignal<PerFile<InlayHintEntry>> = create_rw_signal(HashMap::new());
 
     create_effect(move |_| {
         if let Some(entries) = diag_chan.get() {
@@ -936,8 +961,8 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
         }
     });
     create_effect(move |_| {
-        if let Some(entries) = code_lens_chan.get() {
-            code_lens_sig.set(entries);
+        if let Some((path, entries)) = code_lens_chan.get() {
+            code_lens_sig.update(|m| remember(m, path, entries));
         }
     });
     create_effect(move |_| {
@@ -946,8 +971,8 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
         }
     });
     create_effect(move |_| {
-        if let Some(hints) = inlay_chan.get() {
-            inlay_hints_sig.set(hints);
+        if let Some((path, hints)) = inlay_chan.get() {
+            inlay_hints_sig.update(|m| remember(m, path, hints));
         }
     });
 
@@ -1647,4 +1672,57 @@ fn code_lens_from_file(path: &PathBuf) -> Vec<CodeLensEntry> {
     }
 
     lenses
+}
+
+#[cfg(test)]
+mod per_file_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn hint(line: u32, label: &str) -> InlayHintEntry {
+        InlayHintEntry {
+            line,
+            col: 4,
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn each_file_keeps_its_own_hints() {
+        let mut map: PerFile<InlayHintEntry> = HashMap::new();
+        remember(&mut map, PathBuf::from("/p/a.rs"), vec![hint(1, ": i32")]);
+        remember(
+            &mut map,
+            PathBuf::from("/p/b.rs"),
+            vec![hint(7, ": String")],
+        );
+        // A split pane on b.rs and the main pane on a.rs see their own.
+        let a = for_file(&map, Some(Path::new("/p/a.rs")));
+        let b = for_file(&map, Some(Path::new("/p/b.rs")));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].label, ": i32");
+        assert_eq!(b[0].label, ": String");
+        // A fresh answer replaces the file's old hints; empty clears them.
+        remember(&mut map, PathBuf::from("/p/a.rs"), vec![]);
+        assert!(for_file(&map, Some(Path::new("/p/a.rs"))).is_empty());
+        assert_eq!(for_file(&map, Some(Path::new("/p/b.rs"))).len(), 1);
+        // No file open, or nothing arrived yet: nothing shown.
+        assert!(for_file(&map, None).is_empty());
+        assert!(for_file(&map, Some(Path::new("/p/c.rs"))).is_empty());
+    }
+
+    #[test]
+    fn the_number_of_files_kept_is_bounded() {
+        let mut map: PerFile<CodeLensEntry> = HashMap::new();
+        for i in 0..(PER_FILE_CAP + 20) {
+            remember(&mut map, PathBuf::from(format!("/p/{i}.rs")), vec![]);
+        }
+        assert_eq!(map.len(), PER_FILE_CAP);
+        let last = PathBuf::from(format!("/p/{}.rs", PER_FILE_CAP + 19));
+        assert!(map.contains_key(&last), "the newest file is always kept");
+        // Updating a file already kept never drops another.
+        let kept: Vec<PathBuf> = map.keys().cloned().collect();
+        remember(&mut map, kept[0].clone(), vec![]);
+        assert_eq!(map.len(), PER_FILE_CAP);
+    }
 }
