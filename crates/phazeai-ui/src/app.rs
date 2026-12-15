@@ -107,6 +107,36 @@ pub enum VimMotion {
     ChangeVisualSelection,
 }
 
+/// The left panel after a click in the activity bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeftPanel {
+    pub tab: Tab,
+    pub open: bool,
+    pub width: f64,
+}
+
+/// Width of the left panel when the activity bar opens it.
+pub const LEFT_PANEL_OPEN_WIDTH: f64 = 260.0;
+
+/// What a click on `clicked` in the activity bar does: on the tab an open
+/// panel already shows, it closes the panel; on any other tab, or with the
+/// panel closed, it opens the panel on that tab.
+pub fn activity_bar_click(active: Tab, open: bool, clicked: Tab) -> LeftPanel {
+    if open && active == clicked {
+        LeftPanel {
+            tab: active,
+            open: false,
+            width: 0.0,
+        }
+    } else {
+        LeftPanel {
+            tab: clicked,
+            open: true,
+            width: LEFT_PANEL_OPEN_WIDTH,
+        }
+    }
+}
+
 /// Global IDE state shared across all panels via Floem reactive system.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1069,12 +1099,25 @@ fn send_editor_ai_action(state: &IdeState, on_selection: &str, on_line: &str) {
 // ── Command palette commands ──────────────────────────────────────────────────
 
 #[derive(Clone)]
-pub(crate) struct PaletteCommand {
+pub struct PaletteCommand {
     pub label: &'static str,
     pub action: fn(IdeState),
 }
 
-pub(crate) fn all_commands() -> Vec<PaletteCommand> {
+/// Indices of the palette commands whose label contains `query`, in any case
+/// (all of them for an empty query), in the palette's order.
+pub fn palette_matches(commands: &[PaletteCommand], query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    commands
+        .iter()
+        .enumerate()
+        .filter(|(_, cmd)| q.is_empty() || cmd.label.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Every command the palette (Ctrl+Shift+P) offers, in its order.
+pub fn all_commands() -> Vec<PaletteCommand> {
     vec![
         PaletteCommand {
             label: "Open File…",
@@ -1544,14 +1587,14 @@ fn activity_bar_btn(
             })
     })
     .on_click_stop(move |_| {
-        if state.workbench.left_panel_tab.get() == tab && state.workbench.show_left_panel.get() {
-            state.workbench.show_left_panel.set(false);
-            state.workbench.left_panel_width.set(0.0);
-        } else {
-            state.workbench.left_panel_tab.set(tab);
-            state.workbench.show_left_panel.set(true);
-            state.workbench.left_panel_width.set(260.0);
-        }
+        let next = activity_bar_click(
+            state.workbench.left_panel_tab.get(),
+            state.workbench.show_left_panel.get(),
+            tab,
+        );
+        state.workbench.left_panel_tab.set(next.tab);
+        state.workbench.show_left_panel.set(next.open);
+        state.workbench.left_panel_width.set(next.width);
     })
     .on_event_stop(floem::event::EventListener::PointerEnter, move |_| {
         is_hovered.set(true);
@@ -5079,35 +5122,19 @@ pub(crate) fn handle_ide_key(state: &IdeState, key: &Key, modifiers: &Modifiers)
             // Up/Down — navigate completion popup when open
             floem::keyboard::NamedKey::ArrowDown if !alt && state.editor.completion_open.get() => {
                 let items = state.editor.completions.get();
-                let f = state.editor.completion_filter_text.get().to_lowercase();
-                let filtered: Vec<usize> = items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| f.is_empty() || e.label.to_lowercase().contains(&f))
-                    .map(|(i, _)| i)
-                    .collect();
-                if !filtered.is_empty() {
-                    let sel = state.editor.completion_selected.get();
-                    let cur = filtered.iter().position(|&i| i == sel).unwrap_or(0);
-                    let next = (cur + 1).min(filtered.len() - 1);
-                    state.editor.completion_selected.set(filtered[next]);
+                let f = state.editor.completion_filter_text.get();
+                let sel = state.editor.completion_selected.get();
+                if let Some(next) = crate::lsp_bridge::step_completion(&items, &f, sel, true) {
+                    state.editor.completion_selected.set(next);
                 }
                 return true;
             }
             floem::keyboard::NamedKey::ArrowUp if !alt && state.editor.completion_open.get() => {
                 let items = state.editor.completions.get();
-                let f = state.editor.completion_filter_text.get().to_lowercase();
-                let filtered: Vec<usize> = items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| f.is_empty() || e.label.to_lowercase().contains(&f))
-                    .map(|(i, _)| i)
-                    .collect();
-                if !filtered.is_empty() {
-                    let sel = state.editor.completion_selected.get();
-                    let cur = filtered.iter().position(|&i| i == sel).unwrap_or(0);
-                    let prev = cur.saturating_sub(1);
-                    state.editor.completion_selected.set(filtered[prev]);
+                let f = state.editor.completion_filter_text.get();
+                let sel = state.editor.completion_selected.get();
+                if let Some(next) = crate::lsp_bridge::step_completion(&items, &f, sel, false) {
+                    state.editor.completion_selected.set(next);
                 }
                 return true;
             }

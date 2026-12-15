@@ -127,6 +127,9 @@ pub struct SymbolEntry {
     pub line: u32,
     /// Nesting depth (0 = top-level).
     pub depth: u32,
+    /// The file the symbol is in, for workspace-wide results; `None` for a
+    /// document outline (the symbol is in the open file).
+    pub path: Option<PathBuf>,
 }
 
 /// Parsed signature help result returned by the LSP server.
@@ -200,6 +203,40 @@ pub struct CompletionEntry {
     pub insert_text: String,
     /// Optional short description shown next to the label.
     pub detail: Option<String>,
+}
+
+/// The completions the popup shows for `filter`: indices into `items` of
+/// every entry whose label contains the filter, in any case (all of them for
+/// an empty filter). The popup, its arrow keys and Enter all use this list.
+pub fn matching_completions(items: &[CompletionEntry], filter: &str) -> Vec<usize> {
+    let f = filter.to_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| f.is_empty() || e.label.to_lowercase().contains(&f))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The completion selected after one step `down` (or up) from `selected`,
+/// an index into `items`, among the ones `filter` shows. Stops at either end;
+/// a selection the filter hides moves to the first match. `None` when nothing
+/// matches.
+pub fn step_completion(
+    items: &[CompletionEntry],
+    filter: &str,
+    selected: usize,
+    down: bool,
+) -> Option<usize> {
+    let shown = matching_completions(items, filter);
+    let last = shown.len().checked_sub(1)?;
+    let cur = shown.iter().position(|&i| i == selected);
+    let next = match (cur, down) {
+        (None, _) => 0,
+        (Some(c), true) => (c + 1).min(last),
+        (Some(c), false) => c.saturating_sub(1),
+    };
+    Some(shown[next])
 }
 
 // ── Bridge result struct ──────────────────────────────────────────────────────
@@ -644,7 +681,8 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
                                                         name: si.name,
                                                         kind: kind_str,
                                                         line: si.location.range.start.line + 1,
-                                                        depth: 0}
+                                                        depth: 0,
+                                                        path: phazeai_core::lsp::text::uri_to_path(&si.location.uri)}
                                                 }).collect::<Vec<_>>();
                                                 let _ = ws_syms_tx2.try_send(entries);
                                                 return;
@@ -1001,7 +1039,7 @@ pub fn start_lsp_bridge(workspace_root: PathBuf) -> LspBridgeSignals {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Extract plain text from an `lsp_types::Hover` value.
-fn hover_to_string(hover: lsp_types::Hover) -> String {
+pub fn hover_to_string(hover: lsp_types::Hover) -> String {
     use lsp_types::HoverContents;
     match hover.contents {
         HoverContents::Scalar(ms) => marked_string_to_text(ms),
@@ -1021,7 +1059,7 @@ fn marked_string_to_text(ms: lsp_types::MarkedString) -> String {
     }
 }
 
-fn severity_from_lsp(s: Option<lsp_types::DiagnosticSeverity>) -> DiagSeverity {
+pub fn severity_from_lsp(s: Option<lsp_types::DiagnosticSeverity>) -> DiagSeverity {
     if s == Some(lsp_types::DiagnosticSeverity::WARNING) {
         DiagSeverity::Warning
     } else if s == Some(lsp_types::DiagnosticSeverity::INFORMATION) {
@@ -1460,7 +1498,7 @@ fn document_end(
 
 /// The local path a URI from the language server names (the URI's text when
 /// it is not a `file://` URI).
-fn uri_path(uri: &lsp_types::Uri) -> PathBuf {
+pub fn uri_path(uri: &lsp_types::Uri) -> PathBuf {
     phazeai_core::lsp::text::uri_to_path(uri).unwrap_or_else(|| PathBuf::from(uri.as_str()))
 }
 
@@ -1522,8 +1560,15 @@ fn apply_text_edits(path: &std::path::Path, edits: &[lsp_types::TextEdit]) -> Re
 }
 
 /// Parse an lsp_types::SignatureHelp into our simplified struct.
-fn parse_signature_help(sh: lsp_types::SignatureHelp) -> Option<SignatureHelpResult> {
+pub fn parse_signature_help(sh: lsp_types::SignatureHelp) -> Option<SignatureHelpResult> {
+    // An active signature the server numbers past the list means the first
+    // one (the protocol's rule for an out-of-range value).
     let active_sig = sh.active_signature.unwrap_or(0) as usize;
+    let active_sig = if active_sig < sh.signatures.len() {
+        active_sig
+    } else {
+        0
+    };
     let sig = sh.signatures.into_iter().nth(active_sig)?;
     let label = sig.label.clone();
     let active_param = sh.active_parameter.or(sig.active_parameter).unwrap_or(0) as usize;
@@ -1533,8 +1578,11 @@ fn parse_signature_help(sh: lsp_types::SignatureHelp) -> Option<SignatureHelpRes
         .into_iter()
         .map(|p| match p.label {
             lsp_types::ParameterLabel::Simple(s) => s,
+            // Offsets count UTF-16 units of the label, not bytes.
             lsp_types::ParameterLabel::LabelOffsets([s, e]) => {
-                label.get(s as usize..e as usize).unwrap_or("").to_string()
+                let start = phazeai_core::lsp::text::byte_col(&label, s);
+                let end = phazeai_core::lsp::text::byte_col(&label, e);
+                label.get(start..end).unwrap_or("").to_string()
             }
         })
         .collect();
@@ -1546,7 +1594,7 @@ fn parse_signature_help(sh: lsp_types::SignatureHelp) -> Option<SignatureHelpRes
 }
 
 /// Flatten nested `lsp_types::DocumentSymbol` tree into a flat list with depth info.
-fn flatten_symbols(syms: &[lsp_types::DocumentSymbol], depth: u32) -> Vec<SymbolEntry> {
+pub fn flatten_symbols(syms: &[lsp_types::DocumentSymbol], depth: u32) -> Vec<SymbolEntry> {
     let mut out = Vec::new();
     for sym in syms {
         let kind = match sym.kind {
@@ -1567,6 +1615,7 @@ fn flatten_symbols(syms: &[lsp_types::DocumentSymbol], depth: u32) -> Vec<Symbol
             kind: kind.to_string(),
             line: sym.selection_range.start.line + 1,
             depth,
+            path: None,
         });
         if let Some(children) = &sym.children {
             out.extend(flatten_symbols(children, depth + 1));
@@ -1576,7 +1625,7 @@ fn flatten_symbols(syms: &[lsp_types::DocumentSymbol], depth: u32) -> Vec<Symbol
 }
 
 /// Fallback: scan a source file for symbol definitions with a simple pattern match.
-fn parse_symbols_from_file(path: &PathBuf) -> Vec<SymbolEntry> {
+pub fn parse_symbols_from_file(path: &PathBuf) -> Vec<SymbolEntry> {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return vec![],
@@ -1659,6 +1708,7 @@ fn parse_symbols_from_file(path: &PathBuf) -> Vec<SymbolEntry> {
                     kind: kind.to_string(),
                     line: (i as u32) + 1,
                     depth,
+                    path: None,
                 });
             }
         }
@@ -1667,7 +1717,7 @@ fn parse_symbols_from_file(path: &PathBuf) -> Vec<SymbolEntry> {
 }
 
 /// Convert an LSP `SymbolKind` to a short human-readable string.
-fn symbol_kind_str(kind: lsp_types::SymbolKind) -> String {
+pub fn symbol_kind_str(kind: lsp_types::SymbolKind) -> String {
     use lsp_types::SymbolKind;
     match kind {
         SymbolKind::FILE => "file",
@@ -1701,6 +1751,63 @@ fn symbol_kind_str(kind: lsp_types::SymbolKind) -> String {
     .to_string()
 }
 
+/// Words that may come before a declaration's keyword and are not its kind.
+const DECL_PREFIXES: &[&str] = &[
+    "pub",
+    "pub(crate)",
+    "pub(super)",
+    "async",
+    "unsafe",
+    "const",
+    "extern",
+    "export",
+    "default",
+    "static",
+    "abstract",
+    "public",
+    "private",
+    "protected",
+    "final",
+];
+
+/// Declaration keywords the fallback symbol search looks for.
+const DECL_KEYWORDS: &[&str] = &[
+    "fn",
+    "struct",
+    "impl",
+    "trait",
+    "enum",
+    "class",
+    "def",
+    "function",
+    "interface",
+    "type",
+];
+
+/// The kind and name of the declaration on a source line (`pub async fn
+/// load(` gives `("fn", "load")`), skipping visibility and modifier words.
+/// `None` when the line does not start with a declaration.
+pub fn declaration_kind_and_name(line: &str) -> Option<(String, String)> {
+    let mut words = line.split_whitespace().peekable();
+    while let Some(w) = words.peek() {
+        if DECL_PREFIXES.contains(w) || w.starts_with("pub(") {
+            words.next();
+        } else {
+            break;
+        }
+    }
+    let kind = words.next()?;
+    if !DECL_KEYWORDS.contains(&kind) {
+        return None;
+    }
+    let name: String = words
+        .next()?
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then(|| (kind.to_string(), name))
+}
+
 /// Ripgrep-based fallback workspace symbol search.
 /// Scans for function/struct/trait/impl/class/def declarations matching `query`.
 fn ripgrep_workspace_symbols(query: &str, workspace: &std::path::Path) -> Vec<SymbolEntry> {
@@ -1708,9 +1815,12 @@ fn ripgrep_workspace_symbols(query: &str, workspace: &std::path::Path) -> Vec<Sy
         return vec![];
     }
 
-    // Pattern: lines that look like declarations containing the query term.
+    // Lines that look like declarations whose name contains the query. The
+    // query is matched literally: characters like `(` or `.` are not regex.
     let pattern = format!(
-        r"(?i)(fn|pub fn|async fn|struct|impl|trait|enum|class|def|function|interface|type)\s+{query}"
+        r"(?i)\b({})\s+\w*{}",
+        DECL_KEYWORDS.join("|"),
+        regex::escape(query)
     );
 
     let output = phazeai_core::process::std_command("rg")
@@ -1744,25 +1854,16 @@ fn ripgrep_workspace_symbols(query: &str, workspace: &std::path::Path) -> Vec<Sy
 
         let parsed: Option<SymbolEntry> = (|| {
             let data = val.get("data")?;
-            let _file_path = data.get("path")?.get("text")?.as_str()?;
+            let file_path = data.get("path")?.get("text")?.as_str()?;
             let line_num = data.get("line_number")?.as_u64()? as u32;
             let text = data.get("lines")?.get("text")?.as_str()?.trim();
-
-            // Extract name from the matched line: word after the keyword
-            let parts: Vec<&str> = text.split_whitespace().collect();
-            let (kind_str, name) = if parts.len() >= 2 {
-                let kw = parts[0];
-                let nm = parts[1].trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
-                (kw, nm.to_string())
-            } else {
-                ("sym", text.to_string())
-            };
-
+            let (kind, name) = declaration_kind_and_name(text)?;
             Some(SymbolEntry {
                 name,
-                kind: kind_str.to_string(),
+                kind,
                 line: line_num,
                 depth: 0,
+                path: Some(PathBuf::from(file_path)),
             })
         })();
 
@@ -1776,7 +1877,7 @@ fn ripgrep_workspace_symbols(query: &str, workspace: &std::path::Path) -> Vec<Sy
 
 /// Fallback code lens generation from a source file.
 /// Scans for function/method definitions and attaches a "Run" or "Test" label.
-fn code_lens_from_file(path: &PathBuf) -> Vec<CodeLensEntry> {
+pub fn code_lens_from_file(path: &PathBuf) -> Vec<CodeLensEntry> {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return vec![],

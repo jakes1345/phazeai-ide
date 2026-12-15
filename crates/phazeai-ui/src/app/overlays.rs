@@ -360,12 +360,10 @@ pub(crate) fn command_palette(state: IdeState) -> impl IntoView {
 
     #[allow(clippy::type_complexity)]
     let commands_list = move || -> Vec<(usize, &'static str, fn(IdeState))> {
-        let q = query.get().to_lowercase();
-        all_commands()
+        let commands = all_commands();
+        crate::app::palette_matches(&commands, &query.get())
             .into_iter()
-            .enumerate()
-            .filter(|(_, cmd)| q.is_empty() || cmd.label.to_lowercase().contains(&q))
-            .map(|(idx, cmd)| (idx, cmd.label, cmd.action))
+            .map(|idx| (idx, commands[idx].label, commands[idx].action))
             .collect()
     };
 
@@ -513,12 +511,10 @@ pub(crate) fn completion_popup(state: IdeState) -> impl IntoView {
     let filter = state.editor.completion_filter_text;
 
     let filtered_items = move || -> Vec<(usize, CompletionEntry)> {
-        let f = filter.get().to_lowercase();
-        items
-            .get()
+        let all = items.get();
+        crate::lsp_bridge::matching_completions(&all, &filter.get())
             .into_iter()
-            .enumerate()
-            .filter(|(_, e)| f.is_empty() || e.label.to_lowercase().contains(&f))
+            .map(|i| (i, all[i].clone()))
             .collect()
     };
 
@@ -613,11 +609,7 @@ pub(crate) fn completion_popup(state: IdeState) -> impl IntoView {
 
     let empty_hint = label(move || {
         let f = filter.get().to_lowercase();
-        let count = items
-            .get()
-            .into_iter()
-            .filter(|e| f.is_empty() || e.label.to_lowercase().contains(&f))
-            .count();
+        let count = crate::lsp_bridge::matching_completions(&items.get(), &f).len();
         if count == 0 {
             format!(
                 "No completions{}",
@@ -633,11 +625,7 @@ pub(crate) fn completion_popup(state: IdeState) -> impl IntoView {
     })
     .style(move |s| {
         let f = filter.get().to_lowercase();
-        let count = items
-            .get()
-            .into_iter()
-            .filter(|e| f.is_empty() || e.label.to_lowercase().contains(&f))
-            .count();
+        let count = crate::lsp_bridge::matching_completions(&items.get(), &f).len();
         s.font_size(12.0)
             .color(state.workbench.theme.get().palette.text_muted)
             .padding(12.0)
@@ -666,18 +654,19 @@ pub(crate) fn completion_popup(state: IdeState) -> impl IntoView {
                     Key::Named(NamedKey::Escape) => {
                         state.editor.completion_open.set(false);
                     }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        let f = filter.get().to_lowercase();
-                        let max = items
-                            .get()
-                            .into_iter()
-                            .filter(|e| f.is_empty() || e.label.to_lowercase().contains(&f))
-                            .count()
-                            .saturating_sub(1);
-                        selected.update(|v| *v = (*v + 1).min(max));
-                    }
-                    Key::Named(NamedKey::ArrowUp) => {
-                        selected.update(|v| *v = v.saturating_sub(1));
+                    // `selected` is an index into all the completions, as in
+                    // the rows above; step among the ones the filter shows.
+                    Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::ArrowUp) => {
+                        let down = matches!(&ke.key.logical_key, Key::Named(NamedKey::ArrowDown));
+                        let all = items.get();
+                        if let Some(next) = crate::lsp_bridge::step_completion(
+                            &all,
+                            &filter.get(),
+                            selected.get(),
+                            down,
+                        ) {
+                            selected.set(next);
+                        }
                     }
                     _ => {}
                 }
@@ -1667,6 +1656,7 @@ pub(crate) fn workspace_symbols_overlay(state: IdeState) -> impl IntoView {
     let theme = state.workbench.theme;
     let lsp_cmd = state.project.lsp_cmd.clone();
     let goto_line = state.editor.goto_line;
+    let open_file = state.editor.open_file;
 
     let filtered = move || {
         let q = query.get().to_lowercase();
@@ -1684,11 +1674,22 @@ pub(crate) fn workspace_symbols_overlay(state: IdeState) -> impl IntoView {
     let rows = scroll(
         dyn_stack(
             filtered,
-            |s| format!("{}:{}", s.name, s.line),
+            |s| format!("{}:{}:{:?}", s.name, s.line, s.path),
             move |sym| {
                 let name = sym.name.clone();
                 let kind = sym.kind.clone();
                 let line = sym.line;
+                let sym_path = sym.path.clone();
+                // Where it is: the file name for a symbol in another file.
+                let place = match sym
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    Some(file) => format!("  {file}:{line}"),
+                    None => format!("  :{line}"),
+                };
                 let row_theme = theme;
                 container(
                     stack((
@@ -1700,7 +1701,7 @@ pub(crate) fn workspace_symbols_overlay(state: IdeState) -> impl IntoView {
                             let p = row_theme.get().palette;
                             s.font_size(13.0).color(p.text_primary)
                         }),
-                        label(move || format!("  :{line}")).style(move |s| {
+                        label(move || place.clone()).style(move |s| {
                             let p = row_theme.get().palette;
                             s.font_size(11.0).color(p.text_muted)
                         }),
@@ -1716,6 +1717,10 @@ pub(crate) fn workspace_symbols_overlay(state: IdeState) -> impl IntoView {
                 })
                 .on_click_stop(move |_| {
                     open.set(false);
+                    // A workspace symbol may be in another file: open it first.
+                    if let Some(path) = sym_path.clone() {
+                        open_file.set(Some(path));
+                    }
                     goto_line.set(line);
                 })
             },

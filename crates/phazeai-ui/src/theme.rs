@@ -1351,8 +1351,8 @@ mod tests {
     // value and confirm DEFAULT_EXPLORER_WIDTH (220.0) is NOT the click-open width.
     #[test]
     fn left_panel_open_width_is_always_260() {
-        // The click handler sets left_panel_width to this value (changed from 300.0 in task 2).
-        let click_open_width: f64 = 260.0;
+        // The width the activity bar's click handler opens the panel at.
+        let click_open_width = crate::app::LEFT_PANEL_OPEN_WIDTH;
         assert_eq!(click_open_width, 260.0);
 
         // DEFAULT_EXPLORER_WIDTH is the default session/explorer width (220.0),

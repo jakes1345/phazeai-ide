@@ -512,6 +512,7 @@ mod tests {
                 kind: "fn".into(),
                 line: 12,
                 depth: 0,
+                path: None,
             }]);
         let names: Vec<String> = editor
             .workspace_symbols
