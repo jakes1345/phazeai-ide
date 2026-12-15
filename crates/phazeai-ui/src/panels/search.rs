@@ -611,8 +611,11 @@ pub fn search_panel(state: IdeState) -> impl IntoView {
                             query.get(),
                             replace_text.get(),
                             replace_status,
-                            use_regex.get(),
-                            case_sensitive.get(),
+                            ReplaceOptions {
+                                regex: use_regex.get(),
+                                case_sensitive: case_sensitive.get(),
+                                whole_word: whole_word.get(),
+                            },
                             state3.project.code_search_if_enabled(),
                         );
                     }),
@@ -1097,13 +1100,61 @@ fn perform_search(
     });
 }
 
+/// The Search panel's toggles for Replace All.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplaceOptions {
+    /// `find` is a regular expression (otherwise literal text).
+    pub regex: bool,
+    pub case_sensitive: bool,
+    /// Only whole words, as the search's `--word-regexp` finds them.
+    pub whole_word: bool,
+}
+
+/// One file's text after Replace All, and how many matches were replaced.
+/// It replaces exactly what the search found: the same regex or literal
+/// text, case rule and whole-word rule. In regex mode `$1` / `${name}` in the
+/// replacement name groups; a literal replacement is used as typed, `$`
+/// included. An invalid regex changes nothing.
+pub fn replace_in_text(
+    content: &str,
+    find: &str,
+    replace: &str,
+    opts: ReplaceOptions,
+) -> (String, usize) {
+    if find.is_empty() {
+        return (content.to_string(), 0);
+    }
+    let pattern = if opts.regex {
+        find.to_string()
+    } else {
+        regex::escape(find)
+    };
+    let pattern = if opts.whole_word {
+        format!(r"\b(?:{pattern})\b")
+    } else {
+        pattern
+    };
+    let Ok(re) = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!opts.case_sensitive)
+        .build()
+    else {
+        return (content.to_string(), 0);
+    };
+    let count = re.find_iter(content).count();
+    let replaced = if opts.regex {
+        re.replace_all(content, replace)
+    } else {
+        re.replace_all(content, regex::NoExpand(replace))
+    };
+    (replaced.into_owned(), count)
+}
+
 fn perform_replace_all(
     results: Vec<SearchResult>,
     find: String,
     replace: String,
     status: RwSignal<String>,
-    use_regex: bool,
-    case_sensitive: bool,
+    opts: ReplaceOptions,
     code_search: Option<CodeSearch>,
 ) {
     if find.is_empty() {
@@ -1129,42 +1180,8 @@ fn perform_replace_all(
                 continue;
             };
 
-            let new_content = if use_regex {
-                // Use regex replace
-                if let Ok(re) = regex::RegexBuilder::new(&find2)
-                    .case_insensitive(!case_sensitive)
-                    .build()
-                {
-                    let replaced = re.replace_all(&content, replace2.as_str());
-                    let new_text = replaced.to_string();
-                    if new_text != content {
-                        // Count occurrences approximately by finding the number of matches
-                        replaced_count += re.find_iter(&content).count();
-                    }
-                    new_text
-                } else {
-                    content.clone() // if regex is invalid, skip
-                }
-            } else {
-                let mut count = 0usize;
-                let new = if case_sensitive {
-                    count = content.matches(&find2).count();
-                    content.replace(&find2, &replace2)
-                } else {
-                    // Avoid repeated per-iteration lowercase allocations.
-                    if let Ok(re) = regex::RegexBuilder::new(&regex::escape(&find2))
-                        .case_insensitive(true)
-                        .build()
-                    {
-                        count = re.find_iter(&content).count();
-                        re.replace_all(&content, replace2.as_str()).to_string()
-                    } else {
-                        content.clone()
-                    }
-                };
-                replaced_count += count;
-                new
-            };
+            let (new_content, count) = replace_in_text(&content, &find2, &replace2, opts);
+            replaced_count += count;
 
             if new_content != content && std::fs::write(&path, new_content).is_ok() {
                 replaced_files += 1;

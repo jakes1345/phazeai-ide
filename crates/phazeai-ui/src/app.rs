@@ -50,6 +50,150 @@ use crate::{
     util::safe_get,
 };
 
+/// What vim normal mode knows when a key arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VimNormalState {
+    /// The first key of a two-key command (`d` of `dd`), if one is waiting.
+    pub pending: Option<char>,
+    /// Visual mode is on: `d`, `y`, `c` and `x` act on the selection.
+    pub visual: bool,
+    /// The last change, which `.` repeats.
+    pub last: Option<VimMotion>,
+}
+
+/// What a key does in vim normal mode. The key handler applies it in field
+/// order: pending key, visual flags, leaving normal mode, the ex bar, the
+/// motion, then the change `.` will repeat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VimKeyOutcome {
+    /// The motion or edit for the editor to run.
+    pub motion: Option<VimMotion>,
+    /// The key now waiting for a second one (`None` clears it).
+    pub pending: Option<char>,
+    /// Turn visual mode on or off.
+    pub visual: Option<bool>,
+    /// Line-wise (`V`) or character-wise (`v`) visual mode.
+    pub visual_line: Option<bool>,
+    /// The key enters insert mode.
+    pub leave_normal: bool,
+    /// The key opens the `:` command bar.
+    pub open_ex: bool,
+    /// A change for `.` to repeat later.
+    pub repeatable: Option<VimMotion>,
+}
+
+/// Vim normal mode: what `key` (the typed text of one key) does in `state`.
+/// A second key after a waiting one completes or drops the pair; an unbound
+/// key does nothing. Keys with Ctrl or Alt never reach here.
+pub fn vim_normal_key(state: VimNormalState, key: &str) -> VimKeyOutcome {
+    use VimMotion as M;
+    let mut out = VimKeyOutcome::default();
+    let first = key.chars().next();
+
+    // Two-key sequences: the waiting key decides, and is used up either way.
+    if let Some(prev) = state.pending {
+        match (prev, key) {
+            ('d', "d") => {
+                out.motion = Some(M::DeleteLine);
+                out.repeatable = Some(M::DeleteLine);
+            }
+            ('g', "g") => out.motion = Some(M::GotoFileTop),
+            ('y', "y") => out.motion = Some(M::YankLine),
+            ('c', "c") => {
+                out.leave_normal = true;
+                out.motion = Some(M::ChangeWholeLine);
+                out.repeatable = Some(M::ChangeWholeLine);
+            }
+            ('c', "w") => {
+                out.leave_normal = true;
+                out.motion = Some(M::ChangeWord);
+                out.repeatable = Some(M::ChangeWord);
+            }
+            ('r', _) => {
+                if let Some(c) = first {
+                    out.motion = Some(M::ReplaceChar(c));
+                    out.repeatable = Some(M::ReplaceChar(c));
+                }
+            }
+            ('m', _) => out.motion = first.map(M::SetMark),
+            ('`', _) => out.motion = first.map(M::GotoMark),
+            _ => {}
+        }
+        return out;
+    }
+
+    // Visual mode: d/x, y and c act on the selection and leave visual mode.
+    if state.visual {
+        match key {
+            "d" | "x" => {
+                out.visual = Some(false);
+                out.motion = Some(M::DeleteVisualSelection);
+                out.repeatable = Some(M::DeleteVisualSelection);
+                return out;
+            }
+            "y" => {
+                out.visual = Some(false);
+                out.motion = Some(M::YankVisualSelection);
+                return out;
+            }
+            "c" => {
+                out.visual = Some(false);
+                out.leave_normal = true;
+                out.motion = Some(M::ChangeVisualSelection);
+                out.repeatable = Some(M::ChangeVisualSelection);
+                return out;
+            }
+            _ => {} // other keys move the selection
+        }
+    }
+
+    match key {
+        "h" => out.motion = Some(M::Left),
+        "j" => out.motion = Some(M::Down),
+        "k" => out.motion = Some(M::Up),
+        "l" => out.motion = Some(M::Right),
+        "w" => out.motion = Some(M::WordForward),
+        "b" => out.motion = Some(M::WordBackward),
+        "0" => out.motion = Some(M::LineStart),
+        "$" => out.motion = Some(M::LineEnd),
+        "x" => out.motion = Some(M::DeleteChar),
+        "p" => out.motion = Some(M::Paste),
+        "P" => out.motion = Some(M::PasteBefore),
+        "G" => out.motion = Some(M::GotoFileBottom),
+        "%" => out.motion = Some(M::JumpMatchingBracket),
+        "i" | "a" | "o" | "A" | "I" | "C" => {
+            out.leave_normal = true;
+            out.motion = Some(match key {
+                "i" => M::EnterInsert,
+                "a" => M::EnterInsertAfter,
+                "o" => M::EnterInsertNewlineBelow,
+                "A" => M::InsertAtLineEnd,
+                "I" => M::InsertAtLineStart,
+                _ => M::ChangeToLineEnd,
+            });
+        }
+        "D" => {
+            out.motion = Some(M::DeleteToLineEnd);
+            out.repeatable = Some(M::DeleteToLineEnd);
+        }
+        "v" | "V" => {
+            out.visual = Some(true);
+            out.visual_line = Some(key == "V");
+            out.motion = Some(if key == "V" {
+                M::VisualLineStart
+            } else {
+                M::VisualCharStart
+            });
+        }
+        // `.` runs the last change again (nothing if there was none).
+        "." => out.motion = state.last,
+        ":" => out.open_ex = true,
+        "d" | "g" | "y" | "c" | "r" | "m" | "`" => out.pending = first,
+        _ => {}
+    }
+    out
+}
+
 /// Vim normal-mode motions dispatched to the active editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VimMotion {
@@ -5389,247 +5533,33 @@ pub(crate) fn handle_ide_key(state: &IdeState, key: &Key, modifiers: &Modifiers)
 
         // ── Vim normal-mode keys (no Ctrl) ───────────────
         if state.editor.vim_mode.get() && state.editor.vim_normal_mode.get() && !ctrl && !alt {
-            let pending = state.editor.vim_pending_key.get();
-            let ch_str = ch.as_str();
-
-            // Two-key sequences
-            if let Some(prev) = pending {
-                state.editor.vim_pending_key.set(None);
-                match (prev, ch_str) {
-                    ('d', "d") => {
-                        state.editor.vim_motion.set(Some(VimMotion::DeleteLine));
-                        state
-                            .editor
-                            .vim_last_motion
-                            .set(Some(VimMotion::DeleteLine));
-                    }
-                    ('g', "g") => {
-                        state.editor.vim_motion.set(Some(VimMotion::GotoFileTop));
-                    }
-                    ('y', "y") => {
-                        state.editor.vim_motion.set(Some(VimMotion::YankLine));
-                    }
-                    ('c', "c") => {
-                        state.editor.vim_normal_mode.set(false);
-                        state
-                            .editor
-                            .vim_motion
-                            .set(Some(VimMotion::ChangeWholeLine));
-                        state
-                            .editor
-                            .vim_last_motion
-                            .set(Some(VimMotion::ChangeWholeLine));
-                    }
-                    ('c', "w") => {
-                        state.editor.vim_normal_mode.set(false);
-                        state.editor.vim_motion.set(Some(VimMotion::ChangeWord));
-                        state
-                            .editor
-                            .vim_last_motion
-                            .set(Some(VimMotion::ChangeWord));
-                    }
-                    ('r', _) => {
-                        if let Some(c) = ch_str.chars().next() {
-                            state.editor.vim_motion.set(Some(VimMotion::ReplaceChar(c)));
-                            state
-                                .editor
-                                .vim_last_motion
-                                .set(Some(VimMotion::ReplaceChar(c)));
-                        }
-                    }
-                    ('m', _) => {
-                        if let Some(c) = ch_str.chars().next() {
-                            state.editor.vim_motion.set(Some(VimMotion::SetMark(c)));
-                        }
-                    }
-                    ('`', _) => {
-                        if let Some(c) = ch_str.chars().next() {
-                            state.editor.vim_motion.set(Some(VimMotion::GotoMark(c)));
-                        }
-                    }
-                    _ => {}
-                }
-                return true;
+            let out = vim_normal_key(
+                VimNormalState {
+                    pending: state.editor.vim_pending_key.get(),
+                    visual: state.editor.vim_visual_mode.get_untracked(),
+                    last: state.editor.vim_last_motion.get(),
+                },
+                ch.as_str(),
+            );
+            state.editor.vim_pending_key.set(out.pending);
+            if let Some(visual) = out.visual {
+                state.editor.vim_visual_mode.set(visual);
             }
-
-            // Visual mode intercepts d/y/c to operate on selection
-            if state.editor.vim_visual_mode.get_untracked() {
-                match ch_str {
-                    "d" | "x" => {
-                        state
-                            .editor
-                            .vim_motion
-                            .set(Some(VimMotion::DeleteVisualSelection));
-                        state.editor.vim_visual_mode.set(false);
-                        state
-                            .editor
-                            .vim_last_motion
-                            .set(Some(VimMotion::DeleteVisualSelection));
-                        return true;
-                    }
-                    "y" => {
-                        state
-                            .editor
-                            .vim_motion
-                            .set(Some(VimMotion::YankVisualSelection));
-                        state.editor.vim_visual_mode.set(false);
-                        return true;
-                    }
-                    "c" => {
-                        state.editor.vim_visual_mode.set(false);
-                        state.editor.vim_normal_mode.set(false);
-                        state
-                            .editor
-                            .vim_motion
-                            .set(Some(VimMotion::ChangeVisualSelection));
-                        state
-                            .editor
-                            .vim_last_motion
-                            .set(Some(VimMotion::ChangeVisualSelection));
-                        return true;
-                    }
-                    _ => {} // fall through to normal motion handling
-                }
+            if let Some(line) = out.visual_line {
+                state.editor.vim_visual_line.set(line);
             }
-
-            // Single-key normal mode commands
-            match ch_str {
-                "h" => {
-                    state.editor.vim_motion.set(Some(VimMotion::Left));
-                }
-                "j" => {
-                    state.editor.vim_motion.set(Some(VimMotion::Down));
-                }
-                "k" => {
-                    state.editor.vim_motion.set(Some(VimMotion::Up));
-                }
-                "l" => {
-                    state.editor.vim_motion.set(Some(VimMotion::Right));
-                }
-                "w" => {
-                    state.editor.vim_motion.set(Some(VimMotion::WordForward));
-                }
-                "b" => {
-                    state.editor.vim_motion.set(Some(VimMotion::WordBackward));
-                }
-                "0" => {
-                    state.editor.vim_motion.set(Some(VimMotion::LineStart));
-                }
-                "$" => {
-                    state.editor.vim_motion.set(Some(VimMotion::LineEnd));
-                }
-                "x" => {
-                    state.editor.vim_motion.set(Some(VimMotion::DeleteChar));
-                }
-                "i" => {
-                    state.editor.vim_normal_mode.set(false);
-                    state.editor.vim_motion.set(Some(VimMotion::EnterInsert));
-                }
-                "a" => {
-                    state.editor.vim_normal_mode.set(false);
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::EnterInsertAfter));
-                }
-                "o" => {
-                    state.editor.vim_normal_mode.set(false);
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::EnterInsertNewlineBelow));
-                }
-                // p / P — paste from vim register
-                "p" => {
-                    state.editor.vim_motion.set(Some(VimMotion::Paste));
-                }
-                "P" => {
-                    state.editor.vim_motion.set(Some(VimMotion::PasteBefore));
-                }
-                // G — go to end of file
-                "G" => {
-                    state.editor.vim_motion.set(Some(VimMotion::GotoFileBottom));
-                }
-                // A — insert at end of line
-                "A" => {
-                    state.editor.vim_normal_mode.set(false);
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::InsertAtLineEnd));
-                }
-                // I — insert at start of line
-                "I" => {
-                    state.editor.vim_normal_mode.set(false);
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::InsertAtLineStart));
-                }
-                // C — change to end of line (delete + insert)
-                "C" => {
-                    state.editor.vim_normal_mode.set(false);
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::ChangeToLineEnd));
-                }
-                // D — delete to end of line
-                "D" => {
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::DeleteToLineEnd));
-                    state
-                        .editor
-                        .vim_last_motion
-                        .set(Some(VimMotion::DeleteToLineEnd));
-                }
-                // % — jump to matching bracket
-                "%" => {
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::JumpMatchingBracket));
-                }
-                // v — start char-wise visual mode
-                "v" => {
-                    state.editor.vim_visual_mode.set(true);
-                    state.editor.vim_visual_line.set(false);
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::VisualCharStart));
-                }
-                // V — start line-wise visual mode
-                "V" => {
-                    state.editor.vim_visual_mode.set(true);
-                    state.editor.vim_visual_line.set(true);
-                    state
-                        .editor
-                        .vim_motion
-                        .set(Some(VimMotion::VisualLineStart));
-                }
-                // Escape in visual mode — return to normal
-                // (handled in NamedKey::Escape section below)
-                // . — repeat last change
-                "." => {
-                    if let Some(last) = state.editor.vim_last_motion.get() {
-                        state.editor.vim_motion.set(Some(last));
-                    }
-                }
-                // : — open ex command bar
-                ":" => {
-                    state.editor.vim_ex_open.set(true);
-                    state.editor.vim_ex_input.set(String::new());
-                }
-                // d, g, y, c, r, m, ` — pending keys for two-key sequences
-                "d" | "g" | "y" | "c" | "r" | "m" | "`" => {
-                    if let Some(ch) = ch_str.chars().next() {
-                        state.editor.vim_pending_key.set(Some(ch));
-                    }
-                }
-                _ => {}
+            if out.leave_normal {
+                state.editor.vim_normal_mode.set(false);
+            }
+            if out.open_ex {
+                state.editor.vim_ex_open.set(true);
+                state.editor.vim_ex_input.set(String::new());
+            }
+            if let Some(motion) = out.motion {
+                state.editor.vim_motion.set(Some(motion));
+            }
+            if let Some(motion) = out.repeatable {
+                state.editor.vim_last_motion.set(Some(motion));
             }
             // Normal mode never types text, whether or not the key is bound.
             return true;

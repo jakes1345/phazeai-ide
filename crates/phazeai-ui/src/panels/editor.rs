@@ -213,7 +213,7 @@ impl SyntaxStyle {
 
 /// Returns (start_byte, end_byte, word) for the identifier/word under `offset`,
 /// or `None` if the cursor is not on an identifier character.
-fn word_at_offset(text: &str, offset: usize) -> Option<(usize, usize, String)> {
+pub fn word_at_offset(text: &str, offset: usize) -> Option<(usize, usize, String)> {
     if offset > text.len() {
         return None;
     }
@@ -281,7 +281,7 @@ fn find_word_occurrences(text: &str, word: &str) -> Vec<(usize, usize)> {
 
 /// Returns the identifier/word at `col` (byte offset) within a single line.
 /// This avoids allocating or scanning the full document when the cursor moves.
-fn word_at_line_col(line_text: &str, col: usize) -> Option<String> {
+pub fn word_at_line_col(line_text: &str, col: usize) -> Option<String> {
     if line_text.is_empty() {
         return None;
     }
@@ -1628,61 +1628,15 @@ pub fn editor_panel(
                 return vec![];
             };
             let text = doc.text().to_string();
-            let mut ranges: Vec<(usize, usize)> = vec![];
-            if use_regex {
-                // Regex mode using the regex crate (if available) or simple literal fallback.
-                // Build pattern with optional case-insensitive flag.
-                let pattern = if case {
-                    raw_q.clone()
-                } else {
-                    format!("(?i){raw_q}")
-                };
-                if let Ok(re) = regex::Regex::new(&pattern) {
-                    for m in re.find_iter(&text) {
-                        if m.start() < m.end() {
-                            ranges.push((m.start(), m.end()));
-                        }
-                    }
-                }
-            } else {
-                // Literal mode. Unescape \n and \t so multi-line patterns can be
-                // typed into the single-line input (same escapes as the replace field).
-                let q = raw_q.replace("\\n", "\n").replace("\\t", "\t");
-                if q.is_empty() {
-                    return vec![];
-                }
-                if case {
-                    // Case-sensitive literal search
-                    let mut start = 0usize;
-                    while let Some(pos) = text[start..].find(q.as_str()) {
-                        ranges.push((start + pos, start + pos + q.len()));
-                        start += pos + q.len();
-                    }
-                } else {
-                    // Case-insensitive literal search
-                    let q_lo = q.to_lowercase();
-                    let t_lo = text.to_lowercase();
-                    let mut start = 0usize;
-                    while let Some(pos) = t_lo[start..].find(&q_lo) {
-                        ranges.push((start + pos, start + pos + q_lo.len()));
-                        start += pos + q_lo.len();
-                    }
-                }
-            }
-            // Apply whole-word filter: each match position must have word boundaries.
-            if whole_word && !use_regex {
-                ranges.retain(|&(start, end)| {
-                    let before_ok = start == 0 || {
-                        let c = text[..start].chars().last().unwrap_or(' ');
-                        !c.is_alphanumeric() && c != '_'
-                    };
-                    let after_ok = end >= text.len() || {
-                        let c = text[end..].chars().next().unwrap_or(' ');
-                        !c.is_alphanumeric() && c != '_'
-                    };
-                    before_ok && after_ok
-                });
-            }
+            let mut ranges = crate::panels::find_text::find_matches(
+                &text,
+                &raw_q,
+                crate::panels::find_text::FindOptions {
+                    case_sensitive: case,
+                    regex: use_regex,
+                    whole_word,
+                },
+            );
             // Restrict to the captured selection when the toggle is on.
             if find_in_selection.get() {
                 if let Some((sel_s, sel_e)) = find_sel_range.get() {
@@ -1692,6 +1646,13 @@ pub fn editor_panel(
             ranges
         }
     });
+
+    // The find bar's toggles as they stand, for Replace and Replace All.
+    let find_options = move || crate::panels::find_text::FindOptions {
+        case_sensitive: find_case.get_untracked(),
+        regex: find_regex_mode.get_untracked(),
+        whole_word: find_whole_word.get_untracked(),
+    };
 
     // ── Go-to line (Ctrl+G) ──────────────────────────────────────────────────
     let goto_open: RwSignal<bool> = create_rw_signal(false);
@@ -3010,10 +2971,14 @@ pub fn editor_panel(
                         return;
                     };
                     let sel = Selection::region(start, end);
-                    let replacement = replace_query
-                        .get()
-                        .replace("\\n", "\n")
-                        .replace("\\t", "\t");
+                    let replacement = crate::panels::find_text::replacement_for(
+                        &doc_for_repl.text().to_string(),
+                        start,
+                        end,
+                        &find_query.get_untracked(),
+                        &replace_query.get(),
+                        find_options(),
+                    );
                     doc_for_repl.edit_single(sel, &replacement, EditType::InsertChars);
                     // Keep the captured selection span valid after the edit.
                     if find_in_selection.get_untracked() {
@@ -3043,13 +3008,18 @@ pub fn editor_panel(
                     if offsets.is_empty() {
                         return;
                     }
-                    let replacement = replace_query
-                        .get()
-                        .replace("\\n", "\n")
-                        .replace("\\t", "\t");
-                    // Replace from last to first to preserve earlier offsets.
+                    // Work out every replacement on the text as it is (a regex
+                    // replacement may name the match's groups), then edit from
+                    // last to first to preserve earlier offsets.
+                    let text = doc_for_repl_all.text().to_string();
+                    let query = find_query.get_untracked();
+                    let typed = replace_query.get();
+                    let opts = find_options();
                     let mut total_delta = 0isize;
                     for &(start, end) in offsets.iter().rev() {
+                        let replacement = crate::panels::find_text::replacement_for(
+                            &text, start, end, &query, &typed, opts,
+                        );
                         let sel = Selection::region(start, end);
                         doc_for_repl_all.edit_single(sel, &replacement, EditType::InsertChars);
                         total_delta += replacement.len() as isize - (end - start) as isize;
