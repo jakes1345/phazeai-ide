@@ -231,8 +231,9 @@ pub struct EditorState {
     pub code_actions: RwSignal<Vec<CodeAction>>,
     pub code_actions_open: RwSignal<bool>,
     pub doc_symbols: RwSignal<Vec<SymbolEntry>>,
-    pub inlay_hints: RwSignal<Vec<InlayHintEntry>>,
-    pub code_lens: RwSignal<Vec<CodeLensEntry>>,
+    /// Hints and lenses per file: each pane shows those of its own file.
+    pub inlay_hints: RwSignal<crate::lsp_bridge::PerFile<InlayHintEntry>>,
+    pub code_lens: RwSignal<crate::lsp_bridge::PerFile<CodeLensEntry>>,
     pub folding_ranges: RwSignal<Vec<(u32, u32)>>,
 
     // Nonces & Actions
@@ -283,7 +284,7 @@ pub struct EditorState {
     pub organize_imports_on_save: RwSignal<bool>,
     /// `[editor] format_on_save`.
     pub format_on_save: RwSignal<bool>,
-    pub inlay_hints_sig: RwSignal<Vec<crate::lsp_bridge::InlayHintEntry>>,
+    pub inlay_hints_sig: RwSignal<crate::lsp_bridge::PerFile<crate::lsp_bridge::InlayHintEntry>>,
     pub inlay_hints_toggle: RwSignal<bool>,
     /// `[editor] ai_completions`: while false, the editor requests no inline
     /// AI completions (nothing is sent).
@@ -467,9 +468,9 @@ mod tests {
             workspace_symbols: create_rw_signal(Vec::new()),
             lsp_progress: create_rw_signal(None),
             peek_def_lines: create_rw_signal(Vec::new()),
-            code_lens: create_rw_signal(Vec::new()),
+            code_lens: create_rw_signal(Default::default()),
             folding_ranges: create_rw_signal(Vec::new()),
-            inlay_hints: create_rw_signal(Vec::new()),
+            inlay_hints: create_rw_signal(Default::default()),
         }
     }
 
@@ -528,12 +529,22 @@ mod tests {
         assert!(editor.peek_def_open.get_untracked(), "peek must open");
 
         // Inlay hints: the server's hints are the editor's.
-        lsp.inlay_hints.set(vec![crate::lsp_bridge::InlayHintEntry {
-            line: 3,
-            col: 9,
-            label: ": u64".into(),
-        }]);
-        assert_eq!(editor.inlay_hints_sig.get_untracked().len(), 1);
+        lsp.inlay_hints.update(|m| {
+            crate::lsp_bridge::remember(
+                m,
+                std::path::PathBuf::from("/p/src/lib.rs"),
+                vec![crate::lsp_bridge::InlayHintEntry {
+                    line: 3,
+                    col: 9,
+                    label: ": u64".into(),
+                }],
+            )
+        });
+        let hints = crate::lsp_bridge::for_file(
+            &editor.inlay_hints_sig.get_untracked(),
+            Some(std::path::Path::new("/p/src/lib.rs")),
+        );
+        assert_eq!(hints.len(), 1);
     }
 
     fn toggles(organize: bool, inlay: bool, lens: bool, ai: bool) -> EditorSettings {
