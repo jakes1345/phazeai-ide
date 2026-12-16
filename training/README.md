@@ -4,6 +4,8 @@ Python scripts for fine-tuning a coding model with QLoRA (via Unsloth) and loadi
 
 `python/training/` holds a separate, larger set of training experiments with no README. This folder is the shorter pipeline.
 
+> **For the Phaze model, use [`phaze-model/`](phaze-model/README.md) instead.** It records its training data from PhazeAI's real agent and tools, uses only data whose license allows giving the model away, and is tested. The scripts below predate it: `prepare_tool_data.py` writes `edit_file` calls with `search`/`replace` arguments, which PhazeAI's `edit_file` does not accept (it takes `old_text`/`new_text`), and `prepare_data.py` downloads CodeAlpaca, which was generated with an OpenAI model.
+
 ## What you need
 
 - An NVIDIA GPU with CUDA. `fine_tune.py` exits if it can't find one. Its own notes say 8 GB of VRAM at minimum and 16 to 24 GB recommended.

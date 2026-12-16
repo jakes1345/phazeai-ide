@@ -1,0 +1,19 @@
+# The Phaze model's training scripts. Install PyTorch for your GPU first
+# (https://pytorch.org: the CUDA build for NVIDIA, the ROCm build for AMD).
+# Tested with torch 2.15, transformers 5.27.1, peft 0.22.0 (CPU only so far).
+transformers>=5.0
+peft>=0.18
+accelerate>=1.0
+datasets>=4.0
+huggingface_hub>=0.30
+pyarrow>=15
+safetensors>=0.4
+tokenizers>=0.21
+# QLoRA (train.py --4bit):
+# bitsandbytes>=0.45
+# Fast kernels for Qwen3.5's Gated DeltaNet layers (optional; without them a
+# slower plain-PyTorch path is used):
+# flash-linear-attention
+# causal-conv1d
+# Tests:
+# pytest
