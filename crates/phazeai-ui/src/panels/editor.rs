@@ -411,10 +411,8 @@ impl Styling for SyntaxStyle {
 
     fn line_height(&self, edid: EditorId, line: usize) -> f32 {
         // Return 0 for lines collapsed inside an active fold.
-        for &(fold_start, fold_end) in &self.foldable_ranges {
-            if self.folded_starts.contains(&fold_start) && line > fold_start && line <= fold_end {
-                return 0.0;
-            }
+        if fold_hides_line(&self.foldable_ranges, &self.folded_starts, line) {
+            return 0.0;
         }
         self.inner.line_height(edid, line)
     }
@@ -904,47 +902,72 @@ impl SyntaxStyle {
 /// Detects foldable regions from source text using brace/bracket matching.
 /// Returns `Vec<(start_line, end_line)>` where `start_line` has the `{`
 /// and `end_line` has the matching `}`.  Ranges with start==end are excluded.
-fn detect_fold_ranges(text: &str) -> Vec<(usize, usize)> {
+pub fn detect_fold_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut stack: Vec<usize> = Vec::new();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut in_string = false;
-    let mut string_char = '"';
-    let mut prev_char = '\0';
 
     for (line_idx, line) in text.lines().enumerate() {
-        for ch in line.chars() {
-            if in_string {
-                if ch == string_char && prev_char != '\\' {
-                    in_string = false;
-                }
-            } else {
-                match ch {
-                    '"' | '\'' => {
-                        in_string = true;
-                        string_char = ch;
-                    }
-                    '{' => stack.push(line_idx),
-                    '}' => {
-                        if let Some(start) = stack.pop() {
-                            if line_idx > start {
-                                ranges.push((start, line_idx));
-                            }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            match ch {
+                // A `//` comment runs to the end of the line.
+                '/' if chars.get(i + 1) == Some(&'/') => break,
+                // A quoted string or character: skip to its closing quote on
+                // this line. A `'` with no closing quote is a Rust lifetime
+                // (`&'a str`), not the start of a string.
+                '"' | '\'' | '`' => match closing_quote(&chars, i) {
+                    Some(close) => i = close,
+                    None if ch == '\'' => {}
+                    // An unclosed `"` or backtick: the rest of the line is
+                    // string text (strings don't span lines here).
+                    None => break,
+                },
+                '{' => stack.push(line_idx),
+                '}' => {
+                    if let Some(start) = stack.pop() {
+                        if line_idx > start {
+                            ranges.push((start, line_idx));
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            prev_char = ch;
+            i += 1;
         }
-        // Strings don't span lines in this simplified parser.
-        if in_string {
-            in_string = false;
-        }
-        prev_char = '\0';
     }
     // Sort by start line for consistent ordering.
     ranges.sort_by_key(|&(s, _)| s);
     ranges
+}
+
+/// The index of the quote that closes the one at `open` in `chars`, skipping
+/// backslash-escaped characters; `None` if the line has none.
+fn closing_quote(chars: &[char], open: usize) -> Option<usize> {
+    let quote = chars[open];
+    let mut j = open + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            c if c == quote => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Whether `line` is hidden by a folded range: the lines after a folded
+/// range's first line, through its last, collapse (the first line stays
+/// visible with its fold marker).
+pub fn fold_hides_line(
+    ranges: &[(usize, usize)],
+    folded_starts: &HashSet<usize>,
+    line: usize,
+) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| folded_starts.contains(&start) && line > start && line <= end)
 }
 
 // ── Bracket pair detection ────────────────────────────────────────────────────
@@ -5866,7 +5889,8 @@ pub fn editor_panel(
             move |entry| {
                 let t = cl_theme.get();
                 let _p = &t.palette;
-                label(move || format!("● {} ─ line {}", entry.label, entry.line + 1))
+                // `entry.line` is already 1-based, like the jump target.
+                label(move || format!("● {} ─ line {}", entry.label, entry.line))
                     .style(move |s| {
                         let t2 = cl_theme.get();
                         s.padding_horiz(10.0)
@@ -5878,7 +5902,7 @@ pub fn editor_panel(
                     })
                     .on_click_stop(move |_| {
                         // Jump to the line containing this lens entry
-                        ext_goto_line.set(entry.line + 1);
+                        ext_goto_line.set(entry.line);
                     })
             },
         )

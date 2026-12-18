@@ -1,799 +1,411 @@
-//! Tier 1: Pure logic / state-level tests for PhazeAI IDE.
+//! Tier 1: the IDE's own state logic, without a window or GPU.
 //!
-//! These tests run without a display, GPU, or Floem reactive scope.
-//! They test the exact same logic that runs in production by extracting
-//! pure functions from app.rs keybinding dispatch, command palette filtering,
-//! activity bar toggle, and theme selection.
+//! Every test calls the production function the app uses: the command
+//! palette's filter and command list, the global shortcuts and the commands
+//! they name, the activity bar's click rule, theme names, the git panel's
+//! status parser and the completion popup's filter. Nothing is re-implemented
+//! here. Session save/load is tested in `app.rs` (`session_state_tests`) and
+//! a tab's modified flag in `panels/editor.rs` (`tab_tests`).
 //!
-//! Run: `cargo test --test tier1_state`
+//! Run: `cargo test -p phazeai-ui --test tier1_state`
 
-// ── Command palette filtering ─────────────────────────────────────────────────
+use floem::keyboard::{Key, Modifiers, NamedKey};
+use phazeai_ui::app::{
+    activity_bar_click, all_commands, palette_matches, Tab, LEFT_PANEL_OPEN_WIDTH,
+};
+use phazeai_ui::commands::{create_default_commands, match_global_shortcut};
+use phazeai_ui::lsp_bridge::{matching_completions, step_completion, CompletionEntry};
+use phazeai_ui::panels::git::{parse_porcelain, GitFileStatus};
+use phazeai_ui::ThemeVariant;
 
-const PALETTE_COMMANDS: &[&str] = &[
-    "Open File…",
-    "Toggle Terminal",
-    "Toggle Explorer",
-    "Toggle AI Chat",
-    "Show AI Panel",
-    "Theme: Midnight Blue",
-    "Theme: Cyberpunk 2077",
-    "Theme: Synthwave '84",
-    "Theme: Andromeda",
-    "Theme: Dark",
-    "Theme: Dracula",
-    "Theme: Tokyo Night",
-    "Theme: Monokai",
-    "Theme: Nord Dark",
-    "Theme: Matrix Green",
-    "Theme: Root Shell",
-    "Theme: Light",
-];
+// ── Command palette ──────────────────────────────────────────────────────────
 
-fn filter_commands<'a>(query: &str) -> Vec<&'a str> {
-    let q = query.to_lowercase();
-    PALETTE_COMMANDS
-        .iter()
-        .copied()
-        .filter(|cmd| q.is_empty() || cmd.to_lowercase().contains(&q))
+fn palette_labels(query: &str) -> Vec<&'static str> {
+    let commands = all_commands();
+    palette_matches(&commands, query)
+        .into_iter()
+        .map(|i| commands[i].label)
         .collect()
 }
 
 #[test]
-fn palette_empty_query_returns_all() {
-    let results = filter_commands("");
-    assert_eq!(results.len(), PALETTE_COMMANDS.len());
+fn palette_empty_query_lists_every_command_in_order() {
+    let commands = all_commands();
+    let all: Vec<_> = commands.iter().map(|c| c.label).collect();
+    assert_eq!(palette_labels(""), all);
+    assert!(all.len() > 20, "the palette offers {} commands", all.len());
 }
 
 #[test]
-fn palette_filters_toggle_commands() {
-    let results = filter_commands("toggle");
-    assert_eq!(results.len(), 3);
-    assert!(results.contains(&"Toggle Terminal"));
-    assert!(results.contains(&"Toggle Explorer"));
-    assert!(results.contains(&"Toggle AI Chat"));
+fn palette_labels_are_unique() {
+    let mut labels: Vec<_> = all_commands().iter().map(|c| c.label).collect();
+    let n = labels.len();
+    labels.sort();
+    labels.dedup();
+    assert_eq!(labels.len(), n, "two palette commands share a label");
 }
 
 #[test]
-fn palette_filters_theme_commands() {
-    let results = filter_commands("theme");
-    assert_eq!(results.len(), 12); // 12 themes
-}
-
-#[test]
-fn palette_case_insensitive() {
-    let lower = filter_commands("theme");
-    let upper = filter_commands("THEME");
-    let mixed = filter_commands("ThEmE");
-    assert_eq!(lower.len(), upper.len());
-    assert_eq!(lower.len(), mixed.len());
-}
-
-#[test]
-fn palette_no_match_returns_empty() {
-    let results = filter_commands("zzz_nonexistent_zzz");
-    assert!(results.is_empty());
-}
-
-#[test]
-fn palette_partial_match_open_file() {
-    let results = filter_commands("file");
-    assert!(results.iter().any(|c| c.contains("File")));
-}
-
-// ── Keybinding dispatch ───────────────────────────────────────────────────────
-
-#[derive(Default, Debug)]
-struct MockPanelState {
-    show_left_panel: bool,
-    show_bottom_panel: bool,
-    show_right_panel: bool,
-    left_panel_width: f64,
-    command_palette_open: bool,
-}
-
-impl MockPanelState {
-    fn open() -> Self {
-        Self {
-            show_left_panel: true,
-            left_panel_width: 300.0,
-            show_right_panel: true,
-            ..Default::default()
-        }
-    }
-
-    /// Mirror of app.rs keybinding dispatch (Ctrl+key combos).
-    fn dispatch_ctrl(&mut self, key: char) {
-        match key {
-            'b' => {
-                self.show_left_panel = !self.show_left_panel;
-                self.left_panel_width = if self.show_left_panel { 260.0 } else { 0.0 };
-            }
-            'j' => {
-                self.show_bottom_panel = !self.show_bottom_panel;
-            }
-            '\\' => {
-                self.show_right_panel = !self.show_right_panel;
-            }
-            'p' => {
-                self.command_palette_open = !self.command_palette_open;
-            }
-            _ => {}
-        }
+fn palette_offers_every_theme() {
+    let themes = palette_labels("theme:");
+    for v in ThemeVariant::all() {
+        let label = format!("Theme: {}", v.name());
+        assert!(
+            themes.iter().any(|t| *t == label),
+            "{label} missing from {themes:?}"
+        );
     }
 }
 
 #[test]
-fn ctrl_j_toggles_terminal() {
-    let mut s = MockPanelState::open();
-    assert!(!s.show_bottom_panel);
-    s.dispatch_ctrl('j');
-    assert!(s.show_bottom_panel);
-    s.dispatch_ctrl('j');
-    assert!(!s.show_bottom_panel);
+fn palette_matching_ignores_case() {
+    assert_eq!(palette_labels("TOGGLE"), palette_labels("toggle"));
+    assert!(!palette_labels("toggle").is_empty());
 }
 
 #[test]
-fn ctrl_b_toggles_left_panel_and_width() {
-    let mut s = MockPanelState::open();
-    assert!(s.show_left_panel);
-    s.dispatch_ctrl('b');
-    assert!(!s.show_left_panel);
-    assert_eq!(s.left_panel_width, 0.0);
-    s.dispatch_ctrl('b');
-    assert!(s.show_left_panel);
-    assert_eq!(s.left_panel_width, 260.0);
+fn palette_matches_inside_labels_not_only_at_the_start() {
+    let hits = palette_labels("file");
+    assert!(hits.contains(&"Open File…"), "{hits:?}");
+    assert!(hits.iter().all(|l| l.to_lowercase().contains("file")));
 }
 
 #[test]
-fn ctrl_backslash_toggles_chat_panel() {
-    let mut s = MockPanelState::open();
-    assert!(s.show_right_panel);
-    s.dispatch_ctrl('\\');
-    assert!(!s.show_right_panel);
-    s.dispatch_ctrl('\\');
-    assert!(s.show_right_panel);
+fn palette_no_match_is_empty() {
+    assert!(palette_labels("zzzz-no-such-command").is_empty());
+}
+
+// ── Global shortcuts ─────────────────────────────────────────────────────────
+
+fn shortcut(ch: &str, mods: Modifiers) -> Option<String> {
+    match_global_shortcut(&Key::Character(ch.into()), &mods)
 }
 
 #[test]
-fn ctrl_p_toggles_command_palette() {
-    let mut s = MockPanelState::open();
-    assert!(!s.command_palette_open);
-    s.dispatch_ctrl('p');
-    assert!(s.command_palette_open);
-    s.dispatch_ctrl('p');
-    assert!(!s.command_palette_open);
-}
-
-// ── Activity bar tab toggle ───────────────────────────────────────────────────
-
-#[derive(Default, Debug, PartialEq)]
-enum MockTab {
-    #[default]
-    Explorer,
-    Search,
-    Git,
-    AI,
-    #[allow(dead_code)]
-    Debug,
-}
-
-#[derive(Debug)]
-struct MockActivityBar {
-    tab: MockTab,
-    show_panel: bool,
-    panel_width: f64,
-}
-
-impl Default for MockActivityBar {
-    fn default() -> Self {
-        Self {
-            tab: MockTab::Explorer,
-            show_panel: true,
-            panel_width: 300.0,
-        }
-    }
-}
-
-impl MockActivityBar {
-    /// Mirror of activity_bar_btn on_click_stop logic.
-    fn click(&mut self, tab: MockTab) {
-        if self.tab == tab && self.show_panel {
-            self.show_panel = false;
-            self.panel_width = 0.0;
-        } else {
-            self.tab = tab;
-            self.show_panel = true;
-            self.panel_width = 300.0;
-        }
-    }
-}
-
-#[test]
-fn activity_click_active_tab_closes_panel() {
-    let mut bar = MockActivityBar::default();
-    assert!(bar.show_panel);
-    bar.click(MockTab::Explorer);
-    assert!(!bar.show_panel);
-    assert_eq!(bar.panel_width, 0.0);
-}
-
-#[test]
-fn activity_click_different_tab_switches() {
-    let mut bar = MockActivityBar::default();
-    bar.click(MockTab::Search);
-    assert!(bar.show_panel);
-    assert_eq!(bar.tab, MockTab::Search);
-}
-
-#[test]
-fn activity_click_when_closed_opens_panel() {
-    let mut bar = MockActivityBar {
-        show_panel: false,
-        panel_width: 0.0,
-        tab: MockTab::Explorer,
-    };
-    bar.click(MockTab::Explorer);
-    assert!(bar.show_panel);
-    assert_eq!(bar.panel_width, 300.0);
-}
-
-#[test]
-fn activity_multi_switch_sequence() {
-    let mut bar = MockActivityBar::default();
-    // Explorer open → click Git → Git open
-    bar.click(MockTab::Git);
-    assert_eq!(bar.tab, MockTab::Git);
-    assert!(bar.show_panel);
-    // Click Git again → close
-    bar.click(MockTab::Git);
-    assert!(!bar.show_panel);
-    // Click AI from closed state → AI open
-    bar.click(MockTab::AI);
-    assert_eq!(bar.tab, MockTab::AI);
-    assert!(bar.show_panel);
-}
-
-// ── Theme variant matching ────────────────────────────────────────────────────
-
-// Theme name variants (used as documentation, not in tests directly)
-#[allow(dead_code)]
-const THEME_NAMES: &[&str] = &[
-    "midnight_blue",
-    "midnightblue",
-    "MIDNIGHTBLUE",
-    "cyberpunk",
-    "CYBERPUNK",
-    "synthwave84",
-    "synthwave",
-    "andromeda",
-    "dark",
-    "Dark",
-    "dracula",
-    "tokyonight",
-    "tokyo",
-    "monokai",
-    "norddark",
-    "nord",
-    "matrixgreen",
-    "matrix",
-    "rootshell",
-    "root",
-    "light",
-    "Light",
-];
-
-/// Simplified version of ThemeVariant::from_str logic.
-fn parse_theme(s: &str) -> &'static str {
-    match s.to_lowercase().replace([' ', '-', '_'], "").as_str() {
-        "midnightblue" | "midnight" => "MidnightBlue",
-        "cyberpunk" | "cyber" => "Cyberpunk",
-        "synthwave84" | "synthwave" => "Synthwave84",
-        "andromeda" => "Andromeda",
-        "dracula" => "Dracula",
-        "tokyonight" | "tokyo" => "TokyoNight",
-        "monokai" => "Monokai",
-        "norddark" | "nord" => "NordDark",
-        "matrixgreen" | "matrix" => "MatrixGreen",
-        "rootshell" | "root" => "RootShell",
-        "light" => "Light",
-        _ => "Dark",
-    }
-}
-
-#[test]
-fn theme_parsing_case_insensitive() {
-    assert_eq!(parse_theme("midnightblue"), "MidnightBlue");
-    assert_eq!(parse_theme("MIDNIGHTBLUE"), "MidnightBlue");
-    assert_eq!(parse_theme("MidnightBlue"), "MidnightBlue");
-}
-
-#[test]
-fn theme_parsing_aliases() {
-    assert_eq!(parse_theme("tokyo"), "TokyoNight");
-    assert_eq!(parse_theme("nord"), "NordDark");
-    assert_eq!(parse_theme("matrix"), "MatrixGreen");
-    assert_eq!(parse_theme("root"), "RootShell");
-    assert_eq!(parse_theme("synthwave"), "Synthwave84");
-}
-
-#[test]
-fn theme_unknown_falls_back_to_dark() {
-    assert_eq!(parse_theme("notatheme"), "Dark");
-    assert_eq!(parse_theme(""), "Dark");
-}
-
-// ── Search result deduplication / capping ────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq)]
-struct SearchResult {
-    path: String,
-    line: usize,
-    content: String,
-}
-
-fn cap_results(mut results: Vec<SearchResult>, max: usize) -> Vec<SearchResult> {
-    results.truncate(max);
-    results
-}
-
-#[test]
-fn search_results_capped_at_100() {
-    let results: Vec<SearchResult> = (0..200)
-        .map(|i| SearchResult {
-            path: format!("file{i}.rs"),
-            line: i + 1,
-            content: format!("line {i}"),
-        })
-        .collect();
-    let capped = cap_results(results, 100);
-    assert_eq!(capped.len(), 100);
-}
-
-#[test]
-fn search_results_under_cap_unchanged() {
-    let results: Vec<SearchResult> = (0..50)
-        .map(|i| SearchResult {
-            path: format!("file{i}.rs"),
-            line: i + 1,
-            content: format!("line {i}"),
-        })
-        .collect();
-    let capped = cap_results(results, 100);
-    assert_eq!(capped.len(), 50);
-}
-
-// ── File extension → language detection ──────────────────────────────────────
-
-fn detect_language(path: &str) -> &'static str {
-    match std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-    {
-        "rs" => "Rust",
-        "py" => "Python",
-        "js" | "ts" => "TypeScript",
-        "jsx" | "tsx" => "TSX",
-        "toml" => "TOML",
-        "md" => "Markdown",
-        "json" => "JSON",
-        "yaml" | "yml" => "YAML",
-        "sh" | "bash" => "Shell",
-        "c" | "h" => "C",
-        "cpp" | "hpp" => "C++",
-        "go" => "Go",
-        _ => "Text",
-    }
-}
-
-#[test]
-fn language_detection_rust() {
-    assert_eq!(detect_language("src/main.rs"), "Rust");
-    assert_eq!(detect_language("lib.rs"), "Rust");
-}
-
-#[test]
-fn language_detection_web() {
-    assert_eq!(detect_language("index.ts"), "TypeScript");
-    assert_eq!(detect_language("app.js"), "TypeScript");
-    assert_eq!(detect_language("Component.tsx"), "TSX");
-}
-
-#[test]
-fn language_detection_config() {
-    assert_eq!(detect_language("Cargo.toml"), "TOML");
-    assert_eq!(detect_language("data.json"), "JSON");
-    assert_eq!(detect_language("config.yaml"), "YAML");
-}
-
-#[test]
-fn language_detection_unknown_fallback() {
-    assert_eq!(detect_language("binary.exe"), "Text");
-    assert_eq!(detect_language("README"), "Text");
-    assert_eq!(detect_language("Makefile"), "Text");
-}
-
-// ── Git status parsing ────────────────────────────────────────────────────────
-
-#[derive(Debug, PartialEq)]
-enum GitStatus {
-    Modified,
-    Added,
-    Deleted,
-    Untracked,
-    Renamed,
-}
-
-#[derive(Debug)]
-struct GitEntry {
-    status: GitStatus,
-    path: String,
-}
-
-fn parse_git_porcelain(output: &str) -> Vec<GitEntry> {
-    output
-        .lines()
-        .filter(|l| l.len() >= 4)
-        .filter_map(|line| {
-            let staged = line.chars().next()?;
-            let unstaged = line.chars().nth(1)?;
-            let path = line[3..].trim().to_string();
-
-            let status = match (staged, unstaged) {
-                ('?', '?') => GitStatus::Untracked,
-                ('A', _) | (_, 'A') => GitStatus::Added,
-                ('D', _) | (_, 'D') => GitStatus::Deleted,
-                ('R', _) | (_, 'R') => GitStatus::Renamed,
-                ('M', _) | (_, 'M') => GitStatus::Modified,
-                _ => return None,
-            };
-            Some(GitEntry { status, path })
-        })
-        .collect()
-}
-
-#[test]
-fn git_parse_modified_file() {
-    let output = " M src/main.rs\n";
-    let entries = parse_git_porcelain(output);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].status, GitStatus::Modified);
-    assert_eq!(entries[0].path, "src/main.rs");
-}
-
-#[test]
-fn git_parse_untracked_file() {
-    let output = "?? new_file.rs\n";
-    let entries = parse_git_porcelain(output);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].status, GitStatus::Untracked);
-}
-
-#[test]
-fn git_parse_staged_added() {
-    let output = "A  added.rs\n";
-    let entries = parse_git_porcelain(output);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].status, GitStatus::Added);
-}
-
-#[test]
-fn git_parse_multiple_entries() {
-    let output = " M Cargo.toml\n?? new.rs\nA  staged.rs\n D deleted.rs\n";
-    let entries = parse_git_porcelain(output);
-    assert_eq!(entries.len(), 4);
-}
-
-#[test]
-fn git_parse_empty_output() {
-    let entries = parse_git_porcelain("");
-    assert!(entries.is_empty());
-}
-
-// ── Diagnostic severity ordering ─────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum SeverityLevel {
-    Hint = 0,
-    Info = 1,
-    Warning = 2,
-    Error = 3,
-}
-
-fn severity_priority(s: SeverityLevel) -> u8 {
-    s as u8
-}
-
-#[test]
-fn severity_error_is_highest() {
-    assert!(severity_priority(SeverityLevel::Error) > severity_priority(SeverityLevel::Warning));
-    assert!(severity_priority(SeverityLevel::Warning) > severity_priority(SeverityLevel::Info));
-    assert!(severity_priority(SeverityLevel::Info) > severity_priority(SeverityLevel::Hint));
-}
-
-// ── DiagEntry path parsing ────────────────────────────────────────────────────
-
-fn parse_diag_uri(uri: &str) -> std::path::PathBuf {
-    uri.strip_prefix("file://")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(uri))
-}
-
-#[test]
-fn diag_uri_strips_file_prefix() {
-    let path = parse_diag_uri("file:///home/user/project/src/main.rs");
+fn layout_shortcuts_name_their_commands() {
+    let c = Modifiers::CONTROL;
     assert_eq!(
-        path,
-        std::path::PathBuf::from("/home/user/project/src/main.rs")
+        shortcut("j", c).as_deref(),
+        Some("workbench.action.toggleBottomPanel")
+    );
+    assert_eq!(
+        shortcut("b", c).as_deref(),
+        Some("workbench.action.toggleSidebar")
+    );
+    assert_eq!(
+        shortcut("\\", c).as_deref(),
+        Some("workbench.action.toggleRightPanel")
+    );
+    assert_eq!(
+        shortcut("p", c).as_deref(),
+        Some("workbench.action.quickOpen")
+    );
+    assert_eq!(
+        shortcut("p", c | Modifiers::SHIFT).as_deref(),
+        Some("workbench.action.showCommands")
     );
 }
 
 #[test]
-fn diag_uri_no_prefix_passthrough() {
-    let path = parse_diag_uri("/absolute/path.rs");
-    assert_eq!(path, std::path::PathBuf::from("/absolute/path.rs"));
+fn shortcut_letters_match_in_either_case() {
+    let c = Modifiers::CONTROL | Modifiers::SHIFT;
+    assert_eq!(shortcut("P", c), shortcut("p", c));
 }
 
-// ── CompletionEntry prefix filter ────────────────────────────────────────────
-
-#[derive(Debug, Clone)]
-struct CompletionEntry {
-    label: String,
+#[test]
+fn plain_keys_and_named_keys_are_not_global_shortcuts() {
+    assert_eq!(shortcut("j", Modifiers::empty()), None);
+    assert_eq!(
+        match_global_shortcut(&Key::Named(NamedKey::Enter), &Modifiers::CONTROL),
+        None
+    );
 }
 
-fn filter_completions<'a>(
-    entries: &'a [CompletionEntry],
-    prefix: &str,
-) -> Vec<&'a CompletionEntry> {
-    let p = prefix.to_lowercase();
+#[test]
+fn every_global_shortcut_names_a_registered_command() {
+    // A shortcut whose command id has no command does nothing when pressed.
+    let registry = create_default_commands();
+    let ids: Vec<&str> = registry.get_all().iter().map(|c| c.id).collect();
+    let mods = [
+        Modifiers::CONTROL,
+        Modifiers::CONTROL | Modifiers::SHIFT,
+        Modifiers::CONTROL | Modifiers::ALT,
+    ];
+    let mut found = 0;
+    for ch in "abcdefghijklmnopqrstuvwxyz0123456789=-,\\".chars() {
+        for m in mods {
+            if let Some(id) = shortcut(&ch.to_string(), m) {
+                found += 1;
+                assert!(
+                    ids.contains(&id.as_str()),
+                    "{ch} with {m:?} names {id}, which no command has"
+                );
+            }
+        }
+    }
+    assert!(found >= 15, "only {found} shortcuts found");
+}
+
+// ── Activity bar ─────────────────────────────────────────────────────────────
+
+#[test]
+fn clicking_the_open_tab_closes_the_panel() {
+    let next = activity_bar_click(Tab::Explorer, true, Tab::Explorer);
+    assert!(!next.open);
+    assert_eq!(next.width, 0.0);
+    assert_eq!(next.tab, Tab::Explorer);
+}
+
+#[test]
+fn clicking_another_tab_switches_and_keeps_the_panel_open() {
+    let next = activity_bar_click(Tab::Explorer, true, Tab::Git);
+    assert_eq!(next.tab, Tab::Git);
+    assert!(next.open);
+    assert_eq!(next.width, LEFT_PANEL_OPEN_WIDTH);
+}
+
+#[test]
+fn clicking_any_tab_while_closed_opens_it() {
+    for clicked in [Tab::Explorer, Tab::Search, Tab::Git] {
+        let next = activity_bar_click(Tab::Explorer, false, clicked);
+        assert_eq!(next.tab, clicked);
+        assert!(next.open);
+        assert_eq!(next.width, LEFT_PANEL_OPEN_WIDTH);
+    }
+}
+
+#[test]
+fn a_run_of_clicks() {
+    let mut state = (Tab::Explorer, true);
+    let mut click = |tab| {
+        let n = activity_bar_click(state.0, state.1, tab);
+        state = (n.tab, n.open);
+        state
+    };
+    assert_eq!(click(Tab::Search), (Tab::Search, true));
+    assert_eq!(click(Tab::Search), (Tab::Search, false));
+    assert_eq!(click(Tab::Git), (Tab::Git, true));
+    assert_eq!(click(Tab::Explorer), (Tab::Explorer, true));
+}
+
+// ── Theme names ──────────────────────────────────────────────────────────────
+
+#[test]
+fn theme_display_names_map_back_to_their_theme() {
+    for v in ThemeVariant::all() {
+        assert_eq!(ThemeVariant::from_name(v.name()), *v, "{}", v.name());
+    }
+}
+
+#[test]
+fn theme_names_ignore_case_spaces_and_dashes() {
+    assert_eq!(ThemeVariant::from_name("DRACULA"), ThemeVariant::Dracula);
+    assert_eq!(
+        ThemeVariant::from_name("tokyo-night"),
+        ThemeVariant::TokyoNight
+    );
+    assert_eq!(ThemeVariant::from_name("Nord_Dark"), ThemeVariant::NordDark);
+}
+
+#[test]
+fn theme_short_names() {
+    assert_eq!(ThemeVariant::from_name("cyber"), ThemeVariant::Cyberpunk);
+    assert_eq!(ThemeVariant::from_name("matrix"), ThemeVariant::MatrixGreen);
+    assert_eq!(
+        ThemeVariant::from_name("synthwave"),
+        ThemeVariant::Synthwave84
+    );
+    assert_eq!(ThemeVariant::from_name("default"), ThemeVariant::Phaze);
+}
+
+#[test]
+fn unknown_theme_falls_back_to_dark() {
+    assert_eq!(ThemeVariant::from_name("no-such-theme"), ThemeVariant::Dark);
+    assert_eq!(ThemeVariant::from_name(""), ThemeVariant::Dark);
+}
+
+// ── Git panel status ─────────────────────────────────────────────────────────
+
+fn paths(entries: &[phazeai_ui::panels::git::GitFileEntry]) -> Vec<(&str, GitFileStatus)> {
     entries
         .iter()
-        .filter(|e| e.label.to_lowercase().starts_with(&p))
+        .map(|e| (e.path.as_str(), e.status.clone()))
         .collect()
 }
 
 #[test]
-fn completion_filter_empty_prefix_returns_all() {
-    let entries = vec![
-        CompletionEntry {
-            label: "println".into(),
-        },
-        CompletionEntry {
-            label: "print".into(),
-        },
-        CompletionEntry {
-            label: "eprintln".into(),
-        },
-    ];
-    assert_eq!(filter_completions(&entries, "").len(), 3);
+fn git_status_sorts_files_into_staged_unstaged_and_untracked() {
+    let out = " M src/main.rs\0A  src/new.rs\0?? notes.txt\0D  old.rs\0";
+    let s = parse_porcelain(out);
+    assert_eq!(
+        paths(&s.staged),
+        vec![
+            ("src/new.rs", GitFileStatus::Added),
+            ("old.rs", GitFileStatus::Deleted)
+        ]
+    );
+    assert_eq!(
+        paths(&s.unstaged),
+        vec![("src/main.rs", GitFileStatus::Modified)]
+    );
+    assert_eq!(
+        paths(&s.untracked),
+        vec![("notes.txt", GitFileStatus::Untracked)]
+    );
+    assert!(s.staged.iter().all(|e| e.staged));
+    assert!(s.unstaged.iter().all(|e| !e.staged));
 }
 
 #[test]
-fn completion_filter_by_prefix() {
-    let entries = vec![
-        CompletionEntry {
-            label: "println".into(),
-        },
-        CompletionEntry {
-            label: "print".into(),
-        },
-        CompletionEntry {
-            label: "eprintln".into(),
-        },
-    ];
-    let result = filter_completions(&entries, "print");
-    assert_eq!(result.len(), 2);
-    assert!(result.iter().all(|e| e.label.starts_with("print")));
+fn git_status_lists_a_file_changed_on_both_sides_twice() {
+    let s = parse_porcelain("MM lib.rs\0");
+    assert_eq!(paths(&s.staged), vec![("lib.rs", GitFileStatus::Modified)]);
+    assert_eq!(
+        paths(&s.unstaged),
+        vec![("lib.rs", GitFileStatus::Modified)]
+    );
 }
 
 #[test]
-fn completion_filter_case_insensitive() {
-    let entries = vec![
-        CompletionEntry {
-            label: "PrintLn".into(),
-        },
-        CompletionEntry {
-            label: "eprint".into(),
-        },
-    ];
-    let result = filter_completions(&entries, "PRINT");
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].label, "PrintLn");
+fn git_status_keeps_spaces_in_paths() {
+    let s = parse_porcelain("?? my notes/todo list.md\0");
+    assert_eq!(s.untracked[0].path, "my notes/todo list.md");
 }
 
 #[test]
-fn completion_filter_no_match() {
-    let entries = vec![CompletionEntry {
-        label: "foo".into(),
-    }];
-    assert!(filter_completions(&entries, "bar").is_empty());
-}
-
-// ── Session persistence helpers ───────────────────────────────────────────────
-
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
-struct SessionTab {
-    path: String,
-    is_dirty: bool,
-}
-
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
-struct Session {
-    active_tab: usize,
-    tabs: Vec<SessionTab>,
-    left_panel_width: f64,
-    bottom_panel_height: f64,
-}
-
-impl Session {
-    fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).unwrap()
-    }
-    fn from_toml(s: &str) -> Self {
-        toml::from_str(s).unwrap()
-    }
+fn git_status_rename_gives_the_new_path_and_skips_the_old() {
+    // `-z` puts the old path in its own record after the new one.
+    let s = parse_porcelain("R  src/new_name.rs\0src/old_name.rs\0 M other.rs\0");
+    assert_eq!(
+        paths(&s.staged),
+        vec![("src/new_name.rs", GitFileStatus::Renamed)]
+    );
+    assert_eq!(
+        paths(&s.unstaged),
+        vec![("other.rs", GitFileStatus::Modified)]
+    );
 }
 
 #[test]
-fn session_roundtrip_toml() {
-    let session = Session {
-        active_tab: 1,
-        tabs: vec![
-            SessionTab {
-                path: "/home/user/main.rs".into(),
-                is_dirty: false,
-            },
-            SessionTab {
-                path: "/home/user/lib.rs".into(),
-                is_dirty: true,
-            },
-        ],
-        left_panel_width: 280.0,
-        bottom_panel_height: 200.0,
+fn git_status_shows_merge_conflicts() {
+    let s = parse_porcelain("UU both.rs\0AA added.rs\0DU gone.rs\0");
+    assert_eq!(
+        paths(&s.unstaged),
+        vec![
+            ("both.rs", GitFileStatus::Conflicted),
+            ("added.rs", GitFileStatus::Conflicted),
+            ("gone.rs", GitFileStatus::Conflicted),
+        ]
+    );
+    assert!(s.staged.is_empty());
+}
+
+#[test]
+fn git_status_empty_output_is_clean() {
+    let s = parse_porcelain("");
+    assert!(s.staged.is_empty() && s.unstaged.is_empty() && s.untracked.is_empty());
+}
+
+#[test]
+fn git_status_from_a_real_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "git {args:?} failed");
     };
-    let toml_str = session.to_toml();
-    let loaded = Session::from_toml(&toml_str);
-    assert_eq!(session, loaded);
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "T"]);
+    std::fs::write(dir.path().join("a b.txt"), "one\n").unwrap();
+    std::fs::write(dir.path().join("keep.txt"), "x\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "first"]);
+    git(&["mv", "a b.txt", "renamed file.txt"]);
+    std::fs::write(dir.path().join("keep.txt"), "y\n").unwrap();
+    std::fs::write(dir.path().join("new.txt"), "n\n").unwrap();
+
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain", "-z"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let s = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        paths(&s.staged),
+        vec![("renamed file.txt", GitFileStatus::Renamed)]
+    );
+    assert_eq!(
+        paths(&s.unstaged),
+        vec![("keep.txt", GitFileStatus::Modified)]
+    );
+    assert_eq!(
+        paths(&s.untracked),
+        vec![("new.txt", GitFileStatus::Untracked)]
+    );
+}
+
+// ── Completion popup ─────────────────────────────────────────────────────────
+
+fn completions(labels: &[&str]) -> Vec<CompletionEntry> {
+    labels
+        .iter()
+        .map(|l| CompletionEntry {
+            label: l.to_string(),
+            insert_text: l.to_string(),
+            detail: None,
+        })
+        .collect()
 }
 
 #[test]
-fn session_active_tab_clamped_to_valid_range() {
-    let session = Session {
-        active_tab: 99, // out of range
-        tabs: vec![SessionTab {
-            path: "a.rs".into(),
-            is_dirty: false,
-        }],
-        left_panel_width: 260.0,
-        bottom_panel_height: 160.0,
-    };
-    // Restoration logic should clamp active_tab to tabs.len()-1
-    let clamped = if session.active_tab >= session.tabs.len() {
-        session.tabs.len().saturating_sub(1)
-    } else {
-        session.active_tab
-    };
-    assert_eq!(clamped, 0);
+fn completion_empty_filter_shows_everything() {
+    let items = completions(&["println", "print", "eprintln"]);
+    assert_eq!(matching_completions(&items, ""), vec![0, 1, 2]);
 }
 
 #[test]
-fn session_empty_tabs_stays_empty() {
-    let session = Session {
-        active_tab: 0,
-        tabs: vec![],
-        left_panel_width: 260.0,
-        bottom_panel_height: 160.0,
-    };
-    let toml_str = session.to_toml();
-    let loaded = Session::from_toml(&toml_str);
-    assert!(loaded.tabs.is_empty());
-}
-
-// ── Cursor offset ↔ line/col math (mirrors editor.rs tracking) ───────────────
-
-fn byte_offset_to_line_col(text: &str, byte_offset: usize) -> (u32, u32) {
-    let mut line = 0u32;
-    let mut line_start = 0usize;
-    for (i, ch) in text.char_indices() {
-        if i >= byte_offset {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            line_start = i + 1;
-        }
-    }
-    ((byte_offset - line_start) as u32, line) // (col, line) — swap to match LSP
+fn completion_filter_matches_anywhere_in_the_label_in_any_case() {
+    let items = completions(&["println", "Print", "eprintln", "format"]);
+    // "print" is inside "eprintln" too: the popup matches anywhere.
+    assert_eq!(matching_completions(&items, "PRINT"), vec![0, 1, 2]);
+    assert_eq!(matching_completions(&items, "form"), vec![3]);
 }
 
 #[test]
-fn cursor_offset_line0_col0() {
-    let (col, line) = byte_offset_to_line_col("hello\nworld", 0);
-    assert_eq!(line, 0);
-    assert_eq!(col, 0);
+fn completion_filter_with_no_match_is_empty() {
+    let items = completions(&["println"]);
+    assert!(matching_completions(&items, "xyz").is_empty());
 }
 
 #[test]
-fn cursor_offset_end_of_first_line() {
-    let text = "hello\nworld";
-    let (col, line) = byte_offset_to_line_col(text, 4); // 'o' in "hello"
-    assert_eq!(line, 0);
-    assert_eq!(col, 4);
+fn completion_arrows_move_among_the_shown_entries_only() {
+    let items = completions(&["println", "format", "print", "eprint"]);
+    // "print" shows 0, 2 and 3; 1 is hidden.
+    assert_eq!(step_completion(&items, "print", 0, true), Some(2));
+    assert_eq!(step_completion(&items, "print", 2, true), Some(3));
+    assert_eq!(
+        step_completion(&items, "print", 3, true),
+        Some(3),
+        "stops at the end"
+    );
+    assert_eq!(step_completion(&items, "print", 3, false), Some(2));
+    assert_eq!(
+        step_completion(&items, "print", 0, false),
+        Some(0),
+        "stops at the top"
+    );
 }
 
 #[test]
-fn cursor_offset_second_line_start() {
-    let text = "hello\nworld";
-    let (col, line) = byte_offset_to_line_col(text, 6); // 'w' in "world"
-    assert_eq!(line, 1);
-    assert_eq!(col, 0);
-}
-
-#[test]
-fn cursor_offset_second_line_mid() {
-    let text = "hello\nworld";
-    let (col, line) = byte_offset_to_line_col(text, 9); // 'l' in "world"
-    assert_eq!(line, 1);
-    assert_eq!(col, 3);
-}
-
-// ── Tab dirty-state management ────────────────────────────────────────────────
-
-#[derive(Debug, Default)]
-struct MockEditorTab {
-    #[allow(dead_code)]
-    path: String,
-    content: String,
-    saved_content: String,
-}
-
-impl MockEditorTab {
-    fn new(path: &str, content: &str) -> Self {
-        Self {
-            path: path.into(),
-            content: content.into(),
-            saved_content: content.into(),
-        }
-    }
-    fn is_dirty(&self) -> bool {
-        self.content != self.saved_content
-    }
-    fn save(&mut self) {
-        self.saved_content = self.content.clone();
-    }
-    fn edit(&mut self, new_content: &str) {
-        self.content = new_content.into();
-    }
-}
-
-#[test]
-fn tab_clean_on_open() {
-    let tab = MockEditorTab::new("main.rs", "fn main() {}");
-    assert!(!tab.is_dirty());
-}
-
-#[test]
-fn tab_dirty_after_edit() {
-    let mut tab = MockEditorTab::new("main.rs", "fn main() {}");
-    tab.edit("fn main() { println!(\"hi\"); }");
-    assert!(tab.is_dirty());
-}
-
-#[test]
-fn tab_clean_after_save() {
-    let mut tab = MockEditorTab::new("main.rs", "fn main() {}");
-    tab.edit("fn main() { println!(\"hi\"); }");
-    assert!(tab.is_dirty());
-    tab.save();
-    assert!(!tab.is_dirty());
-}
-
-#[test]
-fn tab_stays_clean_after_content_returns_to_original() {
-    // Once content matches saved_content again → dirty flag clears
-    let mut tab = MockEditorTab::new("main.rs", "fn main() {}");
-    tab.edit("changed");
-    assert!(tab.is_dirty());
-    tab.edit("fn main() {}"); // content back to original
-    assert!(!tab.is_dirty());
+fn completion_arrows_from_a_hidden_entry_go_to_the_first_shown() {
+    let items = completions(&["println", "format", "print"]);
+    assert_eq!(step_completion(&items, "print", 1, true), Some(0));
+    assert_eq!(step_completion(&items, "zzz", 0, true), None);
 }

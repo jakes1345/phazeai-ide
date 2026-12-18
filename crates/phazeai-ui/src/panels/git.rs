@@ -34,6 +34,8 @@ pub enum GitFileStatus {
     Deleted,
     Untracked,
     Renamed,
+    /// Unmerged: both sides changed the file and the merge left conflicts.
+    Conflicted,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +53,7 @@ impl GitFileEntry {
             GitFileStatus::Deleted => "D",
             GitFileStatus::Untracked => "U",
             GitFileStatus::Renamed => "R",
+            GitFileStatus::Conflicted => "!",
         }
     }
 
@@ -61,6 +64,7 @@ impl GitFileEntry {
             GitFileStatus::Deleted => p.git_deleted,
             GitFileStatus::Untracked => p.git_untracked,
             GitFileStatus::Renamed => p.warning,
+            GitFileStatus::Conflicted => p.error,
         }
     }
 }
@@ -98,17 +102,29 @@ pub struct CommitLogEntry {
 
 // ── Git helpers ───────────────────────────────────────────────────────────────
 
-fn parse_porcelain(output: &str) -> GitStatusData {
+/// Parse `git status --porcelain -z`: one `XY PATH` record per file, NUL
+/// terminated, with the old path in a second record for a rename or copy.
+/// Paths come through as git stored them (no quoting, spaces kept). A file
+/// with changes on both sides is listed as staged and as unstaged; an
+/// unmerged file (`U` on either side, `AA`, `DD`) is listed once, unstaged,
+/// as conflicted.
+pub fn parse_porcelain(output: &str) -> GitStatusData {
     let mut data = GitStatusData::default();
-    for line in output.lines() {
-        if line.len() < 3 {
+    let mut records = output.split('\0');
+    while let Some(rec) = records.next() {
+        let mut chars = rec.chars();
+        let (Some(x), Some(y), Some(' ')) = (chars.next(), chars.next(), chars.next()) else {
+            continue;
+        };
+        let path = chars.as_str().to_string();
+        if path.is_empty() {
             continue;
         }
-        let staged_char = line.chars().next().unwrap_or(' ');
-        let unstaged_char = line.chars().nth(1).unwrap_or(' ');
-        let path = line[3..].trim().to_string();
-
-        if staged_char == '?' && unstaged_char == '?' {
+        // A rename or copy carries its old path in the next record.
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            records.next();
+        }
+        if x == '?' && y == '?' {
             data.untracked.push(GitFileEntry {
                 status: GitFileStatus::Untracked,
                 path,
@@ -116,18 +132,25 @@ fn parse_porcelain(output: &str) -> GitStatusData {
             });
             continue;
         }
-
-        let staged_status = char_to_status(staged_char);
-        let unstaged_status = char_to_status(unstaged_char);
-
-        if let Some(s) = staged_status {
+        if x == '!' && y == '!' {
+            continue; // ignored file
+        }
+        if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+            data.unstaged.push(GitFileEntry {
+                status: GitFileStatus::Conflicted,
+                path,
+                staged: false,
+            });
+            continue;
+        }
+        if let Some(s) = char_to_status(x) {
             data.staged.push(GitFileEntry {
                 status: s,
                 path: path.clone(),
                 staged: true,
             });
         }
-        if let Some(s) = unstaged_status {
+        if let Some(s) = char_to_status(y) {
             data.unstaged.push(GitFileEntry {
                 status: s,
                 path,
@@ -140,8 +163,8 @@ fn parse_porcelain(output: &str) -> GitStatusData {
 
 fn char_to_status(c: char) -> Option<GitFileStatus> {
     match c {
-        'M' => Some(GitFileStatus::Modified),
-        'A' => Some(GitFileStatus::Added),
+        'M' | 'T' => Some(GitFileStatus::Modified),
+        'A' | 'C' => Some(GitFileStatus::Added),
         'D' => Some(GitFileStatus::Deleted),
         'R' => Some(GitFileStatus::Renamed),
         _ => None,
@@ -150,7 +173,7 @@ fn char_to_status(c: char) -> Option<GitFileStatus> {
 
 fn run_git_status(root: &std::path::Path) -> GitStatusData {
     let out = phazeai_core::process::std_command("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "-z"])
         .current_dir(root)
         .output();
     match out {
