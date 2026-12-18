@@ -1686,6 +1686,13 @@ impl TermTab {
     }
 }
 
+/// The name a terminal tab takes when the user renames it: the text without
+/// surrounding whitespace, or `None` (keep the old name) when nothing is left.
+pub fn tab_rename(input: &str) -> Option<String> {
+    let name = input.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Real PTY terminal panel with multiple tab support.
 ///
 /// A "+" button spawns a new shell session. Each session is independent —
@@ -1908,8 +1915,9 @@ pub fn terminal_panel(
                                 match e.key.logical_key {
                                     Key::Named(NamedKey::Enter) => {
                                         // Commit rename
-                                        let new_name = rename_text.get_untracked();
-                                        if !new_name.is_empty() {
+                                        if let Some(new_name) =
+                                            tab_rename(&rename_text.get_untracked())
+                                        {
                                             name_sig.set(new_name);
                                         }
                                         editing_tab.set(None);
