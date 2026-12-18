@@ -149,11 +149,11 @@ fn a_config_that_does_not_parse_loads_as_the_defaults() {
     let _home = ConfigHome::new();
     let path = Settings::config_path();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // Broken TOML, TOML without the required [llm] table, and bytes that are
-    // not UTF-8: none of them may stop the IDE or the CLI from starting.
+    // Broken TOML, a value of the wrong type, and bytes that are not UTF-8:
+    // none of them may stop the IDE or the CLI from starting.
     let broken: [&[u8]; 3] = [
         b"[llm\nmodel = ",
-        b"[editor]\nfont_size = 30.0\n",
+        b"[editor]\nfont_size = \"big\"\n",
         b"\xff\xfe not UTF-8",
     ];
     for content in broken {
@@ -165,4 +165,16 @@ fn a_config_that_does_not_parse_loads_as_the_defaults() {
             String::from_utf8_lossy(content)
         );
     }
+}
+
+#[test]
+fn a_config_with_only_some_tables_keeps_them() {
+    let _home = ConfigHome::new();
+    let path = Settings::config_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "[editor]\nfont_size = 30.0\n").unwrap();
+    assert!(Settings::file_problem().is_none());
+    let mut expected = Settings::default();
+    expected.editor.font_size = 30.0;
+    assert_eq!(tables(&Settings::load()), tables(&expected));
 }

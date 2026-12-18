@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(from = "RawSettings")]
 pub struct Settings {
     pub llm: LlmSettings,
@@ -42,7 +42,11 @@ pub struct Settings {
 /// and `[search]` wins.
 #[derive(Deserialize)]
 struct RawSettings {
+    /// Missing: the defaults, as with no file at all. A hand-written config
+    /// often holds only the tables it changes.
+    #[serde(default)]
     llm: LlmSettings,
+    #[serde(default)]
     editor: EditorSettings,
     #[serde(default)]
     search: Option<SearchSettings>,
@@ -89,6 +93,7 @@ impl From<RawSettings> for Settings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RawLlmSettings")]
 pub struct LlmSettings {
     pub provider: LlmProvider,
     pub model: String,
@@ -126,6 +131,71 @@ pub struct LlmSettings {
     /// it off. Unset: [`crate::llm::keep_alive::DEFAULT_KEEP_ALIVE_MINUTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_keep_alive_minutes: Option<u32>,
+}
+
+/// `[llm]` as it is read: every key may be left out. A missing `provider`
+/// is the default one (Ollama), a missing `model` that provider's default
+/// model (another provider's model name would only get the request refused),
+/// and a missing `max_tokens` [`defaults::MAX_TOKENS`].
+#[derive(Deserialize)]
+struct RawLlmSettings {
+    #[serde(default)]
+    provider: Option<LlmProvider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    api_key_env: String,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    context_tokens: Option<usize>,
+    #[serde(default)]
+    small_model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    cache_keep_alive_minutes: Option<u32>,
+}
+
+impl From<RawLlmSettings> for LlmSettings {
+    fn from(raw: RawLlmSettings) -> Self {
+        let defaults = LlmSettings::default();
+        let provider = raw.provider.unwrap_or_else(|| defaults.provider.clone());
+        let model = match raw.model.filter(|m| !m.trim().is_empty()) {
+            Some(model) => model,
+            None if provider == defaults.provider => defaults.model,
+            None => provider.model_after_switch(""),
+        };
+        Self {
+            provider,
+            model,
+            api_key_env: raw.api_key_env,
+            base_url: raw.base_url,
+            max_tokens: raw.max_tokens.unwrap_or(defaults.max_tokens),
+            context_tokens: raw.context_tokens,
+            small_model: raw.small_model,
+            effort: raw.effort,
+            cache_keep_alive_minutes: raw.cache_keep_alive_minutes,
+        }
+    }
+}
+
+impl Default for LlmSettings {
+    fn default() -> Self {
+        Self {
+            provider: LlmProvider::Ollama,
+            model: defaults::DEFAULT_MODEL.to_string(),
+            api_key_env: String::new(),
+            base_url: None,
+            max_tokens: defaults::MAX_TOKENS,
+            context_tokens: None,
+            small_model: None,
+            effort: None,
+            cache_keep_alive_minutes: None,
+        }
+    }
 }
 
 impl LlmSettings {
@@ -468,35 +538,6 @@ impl SearchSettings {
             .filter(|v| !v.is_empty())
             .and_then(|v| std::env::var(v).ok());
         Some(cfg.with_api_key(key))
-    }
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            llm: LlmSettings {
-                provider: LlmProvider::Ollama,
-                model: defaults::DEFAULT_MODEL.to_string(),
-                api_key_env: "".to_string(),
-                base_url: None,
-                max_tokens: defaults::MAX_TOKENS,
-                context_tokens: None,
-                small_model: None,
-                effort: None,
-                cache_keep_alive_minutes: None,
-            },
-            editor: EditorSettings::default(),
-            search: SearchSettings::default(),
-            providers: Vec::new(),
-            model_routes: HashMap::new(),
-            local_ai: Default::default(),
-            updates: UpdateSettings::default(),
-            agent: AgentSettings::default(),
-            permissions: Default::default(),
-            hooks: Default::default(),
-            sandbox: Default::default(),
-            browser: Default::default(),
-        }
     }
 }
 
@@ -993,6 +1034,65 @@ auto_start = false
     }
 
     #[test]
+    fn a_config_with_only_some_keys_loads_and_keeps_them() {
+        // Only the keys a person changed: nothing else is required.
+        let s: Settings = toml::from_str(
+            "[llm]\nprovider = \"lmstudio\"\nmodel = \"qwen3.5-9b\"\n\
+             base_url = \"http://127.0.0.1:8081\"\n",
+        )
+        .unwrap();
+        assert_eq!(s.llm.provider, LlmProvider::LmStudio);
+        assert_eq!(s.llm.model, "qwen3.5-9b");
+        assert_eq!(s.llm.base_url.as_deref(), Some("http://127.0.0.1:8081"));
+        assert_eq!(s.llm.api_key_env, "");
+        assert_eq!(s.llm.max_tokens, defaults::MAX_TOKENS);
+        assert_eq!(s.editor.font_size, EditorSettings::default().font_size);
+
+        // No [llm] at all: the default provider and model.
+        let s: Settings = toml::from_str("[editor]\nfont_size = 18.0\n").unwrap();
+        assert_eq!(s.llm.provider, Settings::default().llm.provider);
+        assert_eq!(s.llm.model, Settings::default().llm.model);
+        assert_eq!(s.editor.font_size, 18.0);
+
+        // An empty file is the defaults.
+        let s: Settings = toml::from_str("").unwrap();
+        assert_eq!(s.llm.model, Settings::default().llm.model);
+    }
+
+    #[test]
+    fn a_provider_without_a_model_gets_that_providers_default_model() {
+        for provider in LlmProvider::ALL {
+            let s: Settings =
+                toml::from_str(&format!("[llm]\nprovider = \"{}\"\n", provider.slug())).unwrap();
+            let expected = if provider == Settings::default().llm.provider {
+                Settings::default().llm.model
+            } else {
+                provider.model_after_switch("")
+            };
+            assert_eq!(s.llm.model, expected, "{provider:?}");
+            if provider != LlmProvider::Azure && provider != LlmProvider::BuiltIn {
+                assert!(!s.llm.model.is_empty(), "{provider:?} got no model");
+            }
+        }
+        // A blank model counts as missing.
+        let s: Settings = toml::from_str("[llm]\nprovider = \"claude\"\nmodel = \" \"\n").unwrap();
+        assert_eq!(s.llm.model, LlmProvider::Claude.model_after_switch(""));
+    }
+
+    #[test]
+    fn a_partial_config_survives_a_save_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[llm]\nprovider = \"groq\"\n").unwrap();
+        let s = Settings::load_from(&path);
+        assert_eq!(s.llm.provider, LlmProvider::Groq);
+        s.save_to(&path).unwrap();
+        let back = Settings::load_from(&path);
+        assert_eq!(back.llm.provider, LlmProvider::Groq);
+        assert_eq!(back.llm.model, s.llm.model);
+    }
+
+    #[test]
     fn old_sidecar_table_loads_with_values_preserved() {
         let s: Settings = toml::from_str(OLD_CONFIG).unwrap();
         assert!(!s.search.enabled);
@@ -1075,9 +1175,14 @@ auto_start = false
     }
 
     #[test]
-    fn a_config_without_the_required_tables_is_still_refused() {
-        assert!(toml::from_str::<Settings>("[sidecar]\nenabled = false\n").is_err());
-        assert!(toml::from_str::<Settings>("[llm]\nprovider = \"ollama\"\n").is_err());
+    fn a_config_without_llm_or_editor_loads_with_their_defaults() {
+        let s: Settings = toml::from_str("[sidecar]\nenabled = false\n").unwrap();
+        assert!(!s.search.enabled);
+        assert_eq!(s.llm.model, Settings::default().llm.model);
+        let s: Settings = toml::from_str("[llm]\nprovider = \"ollama\"\n").unwrap();
+        assert_eq!(s.llm.model, Settings::default().llm.model);
+        // A value of the wrong type is still an error, so saving stays refused.
+        assert!(toml::from_str::<Settings>("[llm]\nmax_tokens = \"many\"\n").is_err());
     }
 
     // ── [llm] base_url ───────────────────────────────────────────────────────
