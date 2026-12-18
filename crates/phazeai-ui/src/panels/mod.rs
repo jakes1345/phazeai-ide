@@ -11,6 +11,7 @@ pub(crate) mod diff_review;
 pub mod editor;
 pub mod explorer;
 pub mod extensions;
+pub mod find_text;
 pub mod git;
 pub mod github_actions;
 pub mod local_ai;
