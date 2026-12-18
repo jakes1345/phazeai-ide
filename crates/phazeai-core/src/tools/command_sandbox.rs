@@ -14,7 +14,9 @@
 //!   the child applies it to itself between `fork` and `exec`, so the shell
 //!   and everything it starts inherit it and can never drop it. Kernels from
 //!   6.7 also fence TCP (`network = false`), and from 6.12 the command can't
-//!   signal processes outside the fence.
+//!   signal processes outside the fence. On an older kernel `network = false`
+//!   keeps the write fence and says the network is not blocked
+//!   ([`describe`]); `mode = "on"` refuses instead.
 //! - **macOS:** `sandbox-exec` with a generated profile (`deny file-write*`
 //!   except the same folders), the mechanism Apple's own tools use.
 //! - **Elsewhere** (Windows, very old kernels): no fence. `mode = "auto"`
@@ -107,16 +109,39 @@ pub fn mechanism() -> Option<&'static str> {
     imp::mechanism()
 }
 
+/// Whether this system can also take the network away from commands
+/// (`network = false`): Linux 6.7+ (Landlock 4) or macOS.
+pub fn can_fence_network() -> bool {
+    imp::can_fence_network()
+}
+
 /// One line for a banner or a status screen.
 pub fn describe(settings: &SandboxSettings) -> String {
-    match (settings.mode, mechanism()) {
+    describe_for(settings, mechanism(), can_fence_network())
+}
+
+/// [`describe`] for a system with fence `mechanism` that can (or can't)
+/// also block the network.
+fn describe_for(
+    settings: &SandboxSettings,
+    mechanism: Option<&str>,
+    can_fence_network: bool,
+) -> String {
+    match (settings.mode, mechanism) {
         (SandboxMode::Off, _) => "Commands are not fenced ([sandbox] mode = \"off\").".into(),
+        (SandboxMode::On, Some(_)) if !settings.network && !can_fence_network => {
+            "Commands are refused: [sandbox] network = false and mode = \"on\", but this \
+             system can't block the network (it needs Linux 6.7 or newer)."
+                .into()
+        }
         (_, Some(how)) => format!(
             "Commands can write only in the project, temp and build caches ({how}){}.",
-            if settings.network {
-                ""
-            } else {
-                ", with no network"
+            match (settings.network, can_fence_network) {
+                (true, _) => "",
+                (false, true) => ", with no network",
+                (false, false) => {
+                    "; the network is NOT blocked: this system can't (it needs Linux 6.7 or newer)"
+                }
             }
         ),
         (SandboxMode::On, None) => {
@@ -341,6 +366,10 @@ mod imp {
         (abi_version() >= 1).then_some("Landlock")
     }
 
+    pub fn can_fence_network() -> bool {
+        abi_version() >= 4
+    }
+
     /// Write rights this ABI knows. Rights a kernel doesn't know can't be
     /// named, or the ruleset is refused.
     fn write_rights(abi: i64) -> u64 {
@@ -412,6 +441,7 @@ mod imp {
             return Ok(None);
         }
         let rights = write_rights(abi);
+        check_network(abi, settings)?;
         let attr = RulesetAttr {
             handled_access_fs: rights,
             handled_access_net: if !settings.network && abi >= 4 {
@@ -427,11 +457,6 @@ mod imp {
             4 | 5 => 16,
             _ => std::mem::size_of::<RulesetAttr>(),
         };
-        if !settings.network && abi < 4 {
-            return Err(io::Error::other(
-                "network = false needs Linux 6.7 or newer (Landlock 4)",
-            ));
-        }
         // SAFETY: `attr` is a valid, live RulesetAttr of at least `size` bytes.
         let fd = unsafe { syscall(SYS_CREATE_RULESET, &attr as *const RulesetAttr, size, 0u32) };
         if fd < 0 {
@@ -449,6 +474,25 @@ mod imp {
             }
         }
         Ok(Some(Ruleset(Arc::new(ruleset))))
+    }
+
+    /// A kernel that can't fence TCP (Landlock < 4) still fences writes:
+    /// losing the network fence must not cost the write fence too. Only mode
+    /// "on" insists on both, and is refused.
+    pub(super) fn check_network(abi: i64, settings: &SandboxSettings) -> io::Result<()> {
+        if settings.network || abi >= 4 {
+            return Ok(());
+        }
+        if settings.mode == super::SandboxMode::On {
+            return Err(io::Error::other(
+                "network = false needs Linux 6.7 or newer (Landlock 4)",
+            ));
+        }
+        tracing::warn!(
+            "[sandbox] network = false: this kernel can't block the network \
+             (needs Linux 6.7+); commands are fenced for writes only"
+        );
+        Ok(())
     }
 
     fn add_rule(ruleset: &OwnedFd, path: &std::path::Path, rights: u64) -> io::Result<()> {
@@ -507,6 +551,10 @@ mod imp {
             .then_some("sandbox-exec")
     }
 
+    pub fn can_fence_network() -> bool {
+        mechanism().is_some()
+    }
+
     pub fn prepare(
         script: &str,
         writable: &[PathBuf],
@@ -536,6 +584,10 @@ mod imp {
 
     pub fn mechanism() -> Option<&'static str> {
         None
+    }
+
+    pub fn can_fence_network() -> bool {
+        false
     }
 
     pub fn prepare(
@@ -644,6 +696,53 @@ mod tests {
         assert!(denial_hint("touch: /etc/x: Permission denied", true).is_some());
         assert!(denial_hint("touch: /etc/x: Permission denied", false).is_none());
         assert!(denial_hint("error: no such file", true).is_none());
+    }
+
+    #[test]
+    fn describe_says_what_is_really_enforced() {
+        let off = SandboxSettings {
+            network: false,
+            ..Default::default()
+        };
+        let on = SandboxSettings {
+            mode: SandboxMode::On,
+            ..off.clone()
+        };
+        let net = SandboxSettings::default();
+        assert!(describe_for(&net, Some("Landlock"), false).ends_with("(Landlock)."));
+        assert!(describe_for(&off, Some("Landlock"), true).contains("with no network"));
+        let text = describe_for(&off, Some("Landlock"), false);
+        assert!(
+            text.contains("write only") && text.contains("NOT blocked"),
+            "{text}"
+        );
+        assert!(!text.contains("with no network"), "{text}");
+        assert!(describe_for(&on, Some("Landlock"), false).starts_with("Commands are refused"));
+        assert!(describe_for(&on, Some("Landlock"), true).contains("with no network"));
+        assert!(describe_for(&off, None, false).contains("not fenced"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_old_kernel_keeps_the_write_fence_when_the_network_cant_be_fenced() {
+        use super::imp::check_network;
+        let off = SandboxSettings {
+            network: false,
+            ..Default::default()
+        };
+        let on = SandboxSettings {
+            mode: SandboxMode::On,
+            ..off.clone()
+        };
+        for abi in 1..=3 {
+            assert!(
+                check_network(abi, &off).is_ok(),
+                "auto still builds the fence"
+            );
+            assert!(check_network(abi, &on).is_err(), "on refuses");
+            assert!(check_network(abi, &SandboxSettings::default()).is_ok());
+        }
+        assert!(check_network(4, &on).is_ok());
     }
 
     #[test]
@@ -807,12 +906,18 @@ mod tests {
                 assert_ne!(code, 0, "{text}");
                 assert!(!text.contains("connected"), "{text}");
             } else {
-                // A kernel that can't fence TCP says so instead of pretending.
+                // A kernel that can't fence TCP says so instead of pretending,
+                // and in mode "auto" still fences writes.
                 let on = SandboxSettings {
                     mode: SandboxMode::On,
-                    ..off
+                    ..off.clone()
                 };
                 assert!(prepare_shell("true", &root, &on).is_err());
+                assert!(describe(&off).contains("NOT blocked"), "{}", describe(&off));
+                if super::super::imp::abi_version() >= 1 {
+                    let prepared = prepare_shell("true", &root, &off).unwrap();
+                    assert_eq!(prepared.fenced_by, Some("Landlock"));
+                }
             }
             drop(listener);
             let _ = std::fs::remove_dir_all(&root);
