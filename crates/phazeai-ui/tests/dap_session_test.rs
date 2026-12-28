@@ -1,6 +1,10 @@
 //! End-to-end DAP session smoke test: compiles a tiny C program, debugs it
 //! through `debug_session::run_session` with a breakpoint, continues, and
-//! expects clean termination. Skips (passes) when no adapter/compiler exists.
+//! expects clean termination.
+//!
+//! Without a debug adapter or a C compiler it skips (passes), so a developer
+//! without one can still run the suite. CI installs gdb and sets
+//! `PHAZEAI_REQUIRE_DEBUGGER=1`, which turns that skip into a failure.
 
 use phazeai_ui::debug_session::{detect_adapter, run_session, DebugCmd, SessionUpdate};
 use phazeai_ui::domain_state::project::DebugStatus;
@@ -8,10 +12,20 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// Skips the test for want of `missing`, or fails it where a debugger is required.
+fn skip(missing: &str) {
+    let required = std::env::var_os("PHAZEAI_REQUIRE_DEBUGGER").is_some_and(|v| v == "1");
+    assert!(
+        !required,
+        "PHAZEAI_REQUIRE_DEBUGGER=1, but there is {missing}: the debugger was not tested"
+    );
+    eprintln!("SKIP: {missing}");
+}
+
 #[test]
 fn dap_session_breakpoint_continue_exit() {
     let Some((adapter_cmd, adapter_args)) = detect_adapter() else {
-        eprintln!("SKIP: no DAP adapter installed");
+        skip("no debug adapter (lldb-dap, lldb-vscode or gdb 14+)");
         return;
     };
 
@@ -33,7 +47,7 @@ fn dap_session_breakpoint_continue_exit() {
     match cc {
         Ok(s) if s.success() => {}
         _ => {
-            eprintln!("SKIP: no C compiler available");
+            skip("no working C compiler (cc)");
             return;
         }
     }

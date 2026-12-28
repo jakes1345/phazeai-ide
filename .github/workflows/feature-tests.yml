@@ -145,8 +145,8 @@ jobs:
       - name: Test context system
         run: |
           cargo test -p phazeai-core --lib -- context:: project::workspace
-          # Only these editor_tests call phazeai_core; the rest test local copies of editor logic
-          cargo test -p phazeai-core --test editor_tests -- outline_ repo_map_
+          # No name filter: every test in the target runs, so a new one cannot be left out.
+          cargo test -p phazeai-core --test editor_tests
 
   # ─────────────────────────────────────────────
   # PROVIDER REGISTRY: config, routing, defaults

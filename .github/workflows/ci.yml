@@ -157,6 +157,9 @@ jobs:
             xvfb xdotool scrot imagemagick fluxbox \
             mesa-vulkan-drivers libgl1-mesa-dri
       - name: Test phazeai-ui (state + integration)
+        env:
+          # The debugger test fails instead of skipping when it finds no debugger.
+          PHAZEAI_REQUIRE_DEBUGGER: "1"
         run: cargo test -p phazeai-ui
       - name: Test phazeai-ui tier2 (xvfb screenshot tests)
         timeout-minutes: 15
@@ -342,6 +345,9 @@ jobs:
           ls -lh target/debug/phazeai
           ls -lh target/debug/phazeai-ui
       - name: Run full test suite
+        env:
+          # The debugger test fails instead of skipping when it finds no debugger.
+          PHAZEAI_REQUIRE_DEBUGGER: "1"
         run: cargo test --workspace
       - name: Disk left after tests
         if: always()
