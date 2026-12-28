@@ -93,9 +93,6 @@ fn breakpoints_before_launch(adapter_cmd: &str) -> bool {
 
 /// Send the session's starting breakpoints, one `setBreakpoints` per file.
 fn set_initial_breakpoints(client: &DapClient, bps_by_file: &HashMap<PathBuf, Vec<u64>>) {
-    // TEMPORARY, reverted in the next commit: drop every breakpoint.
-    let _ = bps_by_file;
-    let bps_by_file = &HashMap::<PathBuf, Vec<u64>>::new();
     for (path, lines) in bps_by_file {
         let bps: Vec<SourceBreakpoint> = lines
             .iter()
