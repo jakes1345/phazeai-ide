@@ -157,6 +157,20 @@ jobs:
             xvfb xdotool scrot imagemagick fluxbox \
             mesa-vulkan-drivers libgl1-mesa-dri \
             gdb
+      - name: TEMPORARY - run the release .deb step on the real IDE binary
+        run: |
+          cargo build -p phazeai-ui
+          mkdir -p /tmp/deb/bin && cp -r assets /tmp/deb/
+          strip -o /tmp/deb/bin/phazeai-ui target/debug/phazeai-ui
+          yq '.jobs.package-linux.steps[] | select(.name == "Build .deb (phazeai-ide)") | .run' \
+            .github/workflows/release.yml | sed 's/^V=.*/V=0.0.0/' > /tmp/deb/step.sh
+          cat /tmp/deb/step.sh
+          cd /tmp/deb && bash -e step.sh
+          dpkg-deb -c phazeai-ide_0.0.0_amd64.deb
+          sudo dpkg -i phazeai-ide_0.0.0_amd64.deb
+          ls -l /usr/bin/phazeai-ide
+          cmp /usr/share/icons/hicolor/256x256/apps/phazeai-ide.png assets/branding/icon_256.png
+          echo "ICON OK"
       - name: Test phazeai-ui (state + integration)
         env:
           # The debugger test fails instead of skipping when it finds no debugger.
