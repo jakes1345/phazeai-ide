@@ -201,8 +201,11 @@ jobs:
         run: |
           V="${{ steps.ver.outputs.V }}"
           PKG="phazeai-ide_${V}_amd64"
+          ICON="usr/share/icons/hicolor/256x256/apps/phazeai-ide.png"
           mkdir -p "${PKG}/DEBIAN" "${PKG}/usr/bin" "${PKG}/usr/share/applications"
           cp bin/phazeai-ui "${PKG}/usr/bin/phazeai-ide"
+          # The menu entry below says Icon=phazeai-ide; the desktop looks it up here by that name.
+          install -D -m 0644 assets/branding/icon_256.png "${PKG}/${ICON}"
           cat > "${PKG}/DEBIAN/control" <<EOF
           Package: phazeai-ide
           Version: ${V}
@@ -221,6 +224,9 @@ jobs:
           Categories=Development;TextEditor;IDE;
           DESK
           dpkg-deb --build "${PKG}" "phazeai-ide_${V}_amd64.deb"
+          # Read the icon back out of the finished package: no icon, no release.
+          dpkg-deb --fsys-tarfile "phazeai-ide_${V}_amd64.deb" \
+            | tar -xO "./${ICON}" | cmp - assets/branding/icon_256.png
 
       # ── .deb (CLI) ──────────────────────────────────────────────────────────
       - name: Build .deb (phazeai-cli)
